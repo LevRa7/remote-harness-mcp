@@ -454,3 +454,215 @@ def test_oauth_rejects_plain_pkce_and_wrong_verifier():
     finally:
         httpd.shutdown()
         httpd.server_close()
+def test_oauth_refresh_token_persistent_linking_and_restart(tmp_path, monkeypatch):
+    monkeypatch.delenv("MESH_OAUTH_CLIENT_ID", raising=False)
+    monkeypatch.delenv("MESH_OAUTH_CLIENT_SECRET", raising=False)
+    monkeypatch.delenv("MESH_OAUTH_REDIRECT_URI", raising=False)
+
+    clients_path = str(tmp_path / "oauth_clients.json")
+    tokens_path = str(tmp_path / "oauth_tokens.json")
+    httpd, port = _start_standalone_http(auth_token="static-tok-refresh")
+    server.StandaloneMCPHandler.oauth_store = server.StandaloneOAuthStore(
+        token_ttl=60,
+        refresh_token_ttl=3600,
+        clients_path=clients_path,
+        tokens_path=tokens_path,
+    )
+    try:
+        # 1. Metadata advertises refresh_token
+        status, _hdrs, raw_meta = _http_request(port, "GET", "/.well-known/oauth-authorization-server")
+        assert status == 200
+        meta = json.loads(raw_meta.decode("utf-8"))
+        assert "refresh_token" in meta["grant_types_supported"]
+
+        # 2. Register dynamic client & complete authorization_code exchange
+        redirect_uri = "https://claude.ai/api/mcp/auth_callback"
+        status, _hdrs, raw_reg = _http_request(
+            port,
+            "POST",
+            "/oauth/register",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"client_name": "Refresh Test Client", "redirect_uris": [redirect_uri]}).encode("utf-8"),
+        )
+        assert status == 201
+        client_id = json.loads(raw_reg.decode("utf-8"))["client_id"]
+
+        verifier, challenge = _pkce_pair()
+        auth_query = urlencode(
+            {
+                "response_type": "code",
+                "client_id": client_id,
+                "redirect_uri": redirect_uri,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "scope": "mcp",
+            }
+        )
+        status, hdrs, _raw = _http_request(port, "GET", f"/oauth/authorize?{auth_query}")
+        assert status == 302
+        location = hdrs.get("Location") or hdrs.get("location")
+        code = parse_qs(urlsplit(location).query)["code"][0]
+
+        token_form = urlencode(
+            {
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": redirect_uri,
+                "client_id": client_id,
+                "code_verifier": verifier,
+            }
+        ).encode("utf-8")
+        status, _hdrs, raw_tok = _http_request(
+            port,
+            "POST",
+            "/oauth/token",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            body=token_form,
+        )
+        assert status == 200
+        tok_resp = json.loads(raw_tok.decode("utf-8"))
+        first_access = tok_resp["access_token"]
+        refresh_token = tok_resp["refresh_token"]
+        assert refresh_token
+
+        # Persisted file must store SHA-256 digests, never plaintext tokens
+        persisted_text = (tmp_path / "oauth_tokens.json").read_text(encoding="utf-8")
+        assert first_access not in persisted_text
+        assert refresh_token not in persisted_text
+
+        # 3. Simulate server restart by reloading store from disk
+        server.StandaloneMCPHandler.oauth_store = server.StandaloneOAuthStore(
+            token_ttl=60,
+            refresh_token_ttl=3600,
+            clients_path=clients_path,
+            tokens_path=tokens_path,
+        )
+
+        # 4. Refresh after restart returns a new access_token and the SAME refresh_token (no rotation)
+        refresh_form = urlencode(
+            {
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+                "client_id": client_id,
+            }
+        ).encode("utf-8")
+        status, _hdrs, raw_ref = _http_request(
+            port,
+            "POST",
+            "/oauth/token",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            body=refresh_form,
+        )
+        assert status == 200
+        ref_resp = json.loads(raw_ref.decode("utf-8"))
+        second_access = ref_resp["access_token"]
+        assert second_access != first_access
+        assert ref_resp["refresh_token"] == refresh_token
+        assert ref_resp["token_type"] == "Bearer"
+        assert ref_resp["expires_in"] == 60
+        assert ref_resp["scope"] == "mcp"
+
+        # 5. Refreshed access token works on /mcp
+        ping_body = json.dumps({"jsonrpc": "2.0", "id": 9, "method": "ping"}).encode("utf-8")
+        status_mcp, _hdrs_m, raw_m = _http_request(
+            port,
+            "POST",
+            "/mcp",
+            headers={
+                "Authorization": f"Bearer {second_access}",
+                "Content-Type": "application/json",
+            },
+            body=ping_body,
+        )
+        assert status_mcp == 200
+        assert json.loads(raw_m.decode("utf-8"))["id"] == 9
+
+        # 6. Reject unknown refresh token and escalated scope
+        bad_refresh = urlencode(
+            {
+                "grant_type": "refresh_token",
+                "refresh_token": "not-a-valid-refresh-token",
+                "client_id": client_id,
+            }
+        ).encode("utf-8")
+        status_bad, _h, raw_bad = _http_request(
+            port,
+            "POST",
+            "/oauth/token",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            body=bad_refresh,
+        )
+        assert status_bad == 400
+        assert json.loads(raw_bad.decode("utf-8"))["error"] == "invalid_grant"
+
+        bad_scope = urlencode(
+            {
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+                "client_id": client_id,
+                "scope": "mcp admin",
+            }
+        ).encode("utf-8")
+        status_scope, _h, raw_scope = _http_request(
+            port,
+            "POST",
+            "/oauth/token",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            body=bad_scope,
+        )
+        assert status_scope == 400
+        assert json.loads(raw_scope.decode("utf-8"))["error"] == "invalid_scope"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_oauth_refresh_token_static_gemini_client_auth(tmp_path):
+    tokens_path = str(tmp_path / "gemini_oauth_tokens.json")
+    store = server.StandaloneOAuthStore(
+        token_ttl=120,
+        refresh_token_ttl=7200,
+        tokens_path=tokens_path,
+        static_client_id="gemini-client-1",
+        static_client_secret="super-secret-value",
+        static_redirect_uri="https://oauth-redirect.googleusercontent.com/r/test-project",
+    )
+    verifier, challenge = _pkce_pair()
+    code, err = store.create_authorization_code(
+        client_id="gemini-client-1",
+        redirect_uri="https://oauth-redirect.googleusercontent.com/r/test-project",
+        code_challenge=challenge,
+        code_challenge_method="S256",
+        scope="mcp",
+    )
+    assert err is None and code is not None
+
+    status, issued = store.exchange_code(
+        code=code,
+        code_verifier=verifier,
+        client_id="gemini-client-1",
+        redirect_uri="https://oauth-redirect.googleusercontent.com/r/test-project",
+        client_secret="super-secret-value",
+    )
+    assert status == 200
+    refresh_token = issued["refresh_token"]
+
+    # Wrong secret must be rejected with 401
+    bad_status, bad_body = store.refresh_access_token(
+        refresh_token=refresh_token,
+        client_id="gemini-client-1",
+        client_secret="wrong-secret",
+    )
+    assert bad_status == 401
+    assert bad_body["error"] == "invalid_client"
+
+    # Valid secret succeeds and preserves the same refresh_token
+    ok_status, refreshed = store.refresh_access_token(
+        refresh_token=refresh_token,
+        client_id="gemini-client-1",
+        client_secret="super-secret-value",
+    )
+    assert ok_status == 200
+    assert refreshed["refresh_token"] == refresh_token
+    assert refreshed["access_token"] != issued["access_token"]
+    assert store.validate_access_token(refreshed["access_token"])
