@@ -1008,24 +1008,28 @@ def _valid_google_oauth_redirect_uri(value: Any) -> bool:
 class StandaloneOAuthStore(object):
     """Minimal OAuth 2.1 store for standalone MCP clients.
 
-    Supports RFC 8414 metadata, RFC 7591 dynamic client registration, and
-    Authorization Code + PKCE S256 token issuance without conflicting with the
-    gateway's Google OIDC cabinet under ``/account``. Dynamic client registrations
-    are persisted when ``clients_path`` is provided; authorization codes and
-    access tokens remain short-lived in-memory state.
+    Supports RFC 8414 metadata, RFC 7591 dynamic client registration,
+    Authorization Code + PKCE S256 token issuance, and persistent
+    ``refresh_token`` renewal without conflicting with the gateway's Google
+    OIDC cabinet under ``/account``. Dynamic client registrations and SHA-256
+    digests of unexpired access and refresh tokens are persisted when
+    ``clients_path`` and ``tokens_path`` are provided.
     """
 
     DEFAULT_CODE_TTL = 300
     DEFAULT_TOKEN_TTL = 3600
+    DEFAULT_REFRESH_TOKEN_TTL = 30 * 24 * 3600
     MAX_CLIENTS = 256
     MAX_CODES = 512
     MAX_TOKENS = 512
+    MAX_REFRESH_TOKENS = 512
     MAX_PENDING_AUTHORIZATIONS = 512
 
     def __init__(
         self,
         code_ttl: int = DEFAULT_CODE_TTL,
         token_ttl: Optional[int] = None,
+        refresh_token_ttl: Optional[int] = None,
         clients_path: Optional[str] = None,
         tokens_path: Optional[str] = None,
         static_client_id: Optional[str] = None,
@@ -1035,9 +1039,11 @@ class StandaloneOAuthStore(object):
         self._lock = threading.Lock()
         self._code_ttl = max(30, int(code_ttl))
         self._explicit_token_ttl = token_ttl
+        self._explicit_refresh_token_ttl = refresh_token_ttl
         self._clients: Dict[str, Dict[str, Any]] = {}
         self._codes: Dict[str, Dict[str, Any]] = {}
         self._tokens: Dict[str, Dict[str, Any]] = {}
+        self._refresh_tokens: Dict[str, Dict[str, Any]] = {}
         self._pending_authorizations: Dict[str, Dict[str, Any]] = {}
         self._completed_authorizations: Dict[str, Dict[str, Any]] = {}
         self._completion_lock = threading.Lock()
@@ -1057,7 +1063,7 @@ class StandaloneOAuthStore(object):
                 "client_id": self._static_client_id,
                 "client_name": "Gemini Remote Harness MCP",
                 "redirect_uris": [self._static_redirect_uri],
-                "grant_types": ["authorization_code"],
+                "grant_types": ["authorization_code", "refresh_token"],
                 "response_types": ["code"],
                 "token_endpoint_auth_method": "client_secret_post",
                 "_client_secret": self._static_client_secret,
@@ -1111,33 +1117,43 @@ class StandaloneOAuthStore(object):
         except OSError:
             pass
 
+    @staticmethod
+    def _load_token_map(records: Any, now: float, max_entries: int) -> Dict[str, Dict[str, Any]]:
+        loaded: Dict[str, Dict[str, Any]] = {}
+        if not isinstance(records, dict):
+            return loaded
+        for token_hash, record in records.items():
+            if not isinstance(token_hash, str) or len(token_hash) != 64 or not isinstance(record, dict):
+                continue
+            try:
+                int(token_hash, 16)
+                expires_at = float(record.get("expires_at", 0))
+            except (TypeError, ValueError):
+                continue
+            if expires_at <= now:
+                continue
+            loaded[token_hash] = {
+                "client_id": str(record.get("client_id") or ""),
+                "scope": str(record.get("scope") or "mcp"),
+                "expires_at": expires_at,
+            }
+            if len(loaded) >= max_entries:
+                break
+        return loaded
+
     def _load_tokens(self) -> None:
         if not self._tokens_path or not os.path.isfile(self._tokens_path):
             return
         try:
             with open(self._tokens_path, "r", encoding="utf-8") as handle:
                 payload = json.load(handle)
-            records = payload.get("tokens", {}) if isinstance(payload, dict) else {}
             now = time.time()
-            if not isinstance(records, dict):
+            if not isinstance(payload, dict):
                 return
-            for token_hash, record in records.items():
-                if not isinstance(token_hash, str) or len(token_hash) != 64 or not isinstance(record, dict):
-                    continue
-                try:
-                    int(token_hash, 16)
-                    expires_at = float(record.get("expires_at", 0))
-                except (TypeError, ValueError):
-                    continue
-                if expires_at <= now:
-                    continue
-                self._tokens[token_hash] = {
-                    "client_id": str(record.get("client_id") or ""),
-                    "scope": str(record.get("scope") or "mcp"),
-                    "expires_at": expires_at,
-                }
-                if len(self._tokens) >= self.MAX_TOKENS:
-                    break
+            self._tokens = self._load_token_map(payload.get("tokens"), now, self.MAX_TOKENS)
+            self._refresh_tokens = self._load_token_map(
+                payload.get("refresh_tokens"), now, self.MAX_REFRESH_TOKENS
+            )
         except Exception as exc:
             logger.warning("Could not load standalone OAuth tokens: %s", exc)
 
@@ -1149,7 +1165,11 @@ class StandaloneOAuthStore(object):
         tmp = self._tokens_path + ".tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump({"tokens": self._tokens}, handle, ensure_ascii=False)
+            json.dump(
+                {"tokens": self._tokens, "refresh_tokens": self._refresh_tokens},
+                handle,
+                ensure_ascii=False,
+            )
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
@@ -1167,11 +1187,25 @@ class StandaloneOAuthStore(object):
         except (TypeError, ValueError):
             return self.DEFAULT_TOKEN_TTL
 
+    def _refresh_token_ttl(self) -> int:
+        min_ttl = self._token_ttl()
+        if self._explicit_refresh_token_ttl is not None:
+            return max(min_ttl, int(self._explicit_refresh_token_ttl))
+        try:
+            return max(
+                min_ttl,
+                int(os.environ.get("MESH_OAUTH_REFRESH_TOKEN_TTL", self.DEFAULT_REFRESH_TOKEN_TTL)),
+            )
+        except (TypeError, ValueError):
+            return max(min_ttl, self.DEFAULT_REFRESH_TOKEN_TTL)
+
     def _prune_locked(self, now: float) -> None:
         self._codes = {k: v for k, v in self._codes.items() if v["expires_at"] > now}
         active_tokens = {k: v for k, v in self._tokens.items() if v["expires_at"] > now}
-        if len(active_tokens) != len(self._tokens):
+        active_refresh_tokens = {k: v for k, v in self._refresh_tokens.items() if v["expires_at"] > now}
+        if len(active_tokens) != len(self._tokens) or len(active_refresh_tokens) != len(self._refresh_tokens):
             self._tokens = active_tokens
+            self._refresh_tokens = active_refresh_tokens
             try:
                 self._persist_tokens_locked()
             except Exception as exc:
@@ -1184,7 +1218,7 @@ class StandaloneOAuthStore(object):
             "authorization_endpoint": f"{issuer}/oauth/authorize",
             "token_endpoint": f"{issuer}/oauth/token",
             "response_types_supported": ["code"],
-            "grant_types_supported": ["authorization_code"],
+            "grant_types_supported": ["authorization_code", "refresh_token"],
             "code_challenge_methods_supported": ["S256"],
             "scopes_supported": ["mcp"],
         }
@@ -1230,7 +1264,7 @@ class StandaloneOAuthStore(object):
             "client_id_issued_at": issued_at,
             "client_name": client_name,
             "redirect_uris": [str(u).strip() for u in redirect_uris],
-            "grant_types": ["authorization_code"],
+            "grant_types": ["authorization_code", "refresh_token"],
             "response_types": ["code"],
             "token_endpoint_auth_method": "none",
         }
@@ -1392,6 +1426,23 @@ class StandaloneOAuthStore(object):
                 }
             return code, record, error
 
+    def _authenticate_client_locked(
+        self, client_id: str, client_secret: str
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[Tuple[int, Dict[str, Any]]]]:
+        client = self._clients.get(client_id)
+        if not client:
+            return None, (401, {"error": "invalid_client", "error_description": "Unknown client_id."})
+        expected_secret = client.get("_client_secret")
+        if expected_secret:
+            if not hmac.compare_digest(
+                str(client_secret).encode("utf-8", "surrogateescape"),
+                str(expected_secret).encode("utf-8", "surrogateescape"),
+            ):
+                return None, (401, {"error": "invalid_client", "error_description": "Client authentication failed."})
+        elif client_secret:
+            return None, (401, {"error": "invalid_client", "error_description": "This client must not use a secret."})
+        return client, None
+
     def exchange_code(
         self,
         *,
@@ -1404,18 +1455,9 @@ class StandaloneOAuthStore(object):
         now = time.time()
         with self._lock:
             self._prune_locked(now)
-            client = self._clients.get(client_id)
-            if not client:
-                return 401, {"error": "invalid_client", "error_description": "Unknown client_id."}
-            expected_secret = client.get("_client_secret")
-            if expected_secret:
-                if not hmac.compare_digest(
-                    str(client_secret).encode("utf-8", "surrogateescape"),
-                    str(expected_secret).encode("utf-8", "surrogateescape"),
-                ):
-                    return 401, {"error": "invalid_client", "error_description": "Client authentication failed."}
-            elif client_secret:
-                return 401, {"error": "invalid_client", "error_description": "This client must not use a secret."}
+            _client, auth_error = self._authenticate_client_locked(client_id, client_secret)
+            if auth_error is not None:
+                return auth_error
             record = self._codes.pop(code, None)
             if not record or record["expires_at"] <= now:
                 return 400, {
@@ -1456,28 +1498,122 @@ class StandaloneOAuthStore(object):
                     "error_description": "PKCE code_verifier mismatch.",
                 }
             ttl = self._token_ttl()
+            refresh_ttl = self._refresh_token_ttl()
             access_token = secrets.token_urlsafe(32)
+            refresh_token = secrets.token_urlsafe(32)
             previous_tokens = dict(self._tokens)
+            previous_refresh_tokens = dict(self._refresh_tokens)
             if len(self._tokens) >= self.MAX_TOKENS:
                 oldest_hash = next(iter(self._tokens))
                 self._tokens.pop(oldest_hash, None)
+            if len(self._refresh_tokens) >= self.MAX_REFRESH_TOKENS:
+                oldest_refresh_hash = next(iter(self._refresh_tokens))
+                self._refresh_tokens.pop(oldest_refresh_hash, None)
             token_hash = hashlib.sha256(access_token.encode("ascii")).hexdigest()
+            refresh_hash = hashlib.sha256(refresh_token.encode("ascii")).hexdigest()
             self._tokens[token_hash] = {
                 "client_id": record["client_id"],
                 "scope": record["scope"],
                 "expires_at": now + ttl,
             }
+            self._refresh_tokens[refresh_hash] = {
+                "client_id": record["client_id"],
+                "scope": record["scope"],
+                "expires_at": now + refresh_ttl,
+            }
             try:
                 self._persist_tokens_locked()
             except Exception as exc:
                 self._tokens = previous_tokens
+                self._refresh_tokens = previous_refresh_tokens
                 logger.error("Could not persist standalone OAuth token: %s", exc)
                 return 500, {"error": "server_error", "error_description": "Could not persist access token."}
             return 200, {
                 "access_token": access_token,
                 "token_type": "Bearer",
                 "expires_in": ttl,
+                "refresh_token": refresh_token,
                 "scope": record["scope"],
+            }
+
+    def refresh_access_token(
+        self,
+        *,
+        refresh_token: str,
+        client_id: str,
+        client_secret: str = "",
+        scope: str = "",
+    ) -> Tuple[int, Dict[str, Any]]:
+        now = time.time()
+        with self._lock:
+            self._prune_locked(now)
+            _client, auth_error = self._authenticate_client_locked(client_id, client_secret)
+            if auth_error is not None:
+                return auth_error
+            if not isinstance(refresh_token, str) or not refresh_token:
+                return 400, {
+                    "error": "invalid_grant",
+                    "error_description": "Missing or invalid refresh token.",
+                }
+            refresh_hash = hashlib.sha256(refresh_token.encode("utf-8", "surrogateescape")).hexdigest()
+            record = self._refresh_tokens.get(refresh_hash)
+            if not record or record["expires_at"] <= now:
+                return 400, {
+                    "error": "invalid_grant",
+                    "error_description": "Invalid or expired refresh token.",
+                }
+            if not hmac.compare_digest(
+                str(client_id).encode("utf-8", "surrogateescape"),
+                str(record["client_id"]).encode("utf-8", "surrogateescape"),
+            ):
+                return 400, {
+                    "error": "invalid_grant",
+                    "error_description": "client_id does not match refresh token.",
+                }
+            granted_scope = record["scope"]
+            requested_scope = scope.strip() if isinstance(scope, str) else ""
+            if requested_scope:
+                allowed_scopes = set(granted_scope.split())
+                if not set(requested_scope.split()).issubset(allowed_scopes):
+                    return 400, {
+                        "error": "invalid_scope",
+                        "error_description": "Requested scope exceeds original grant.",
+                    }
+                granted_scope = requested_scope
+            ttl = self._token_ttl()
+            refresh_ttl = self._refresh_token_ttl()
+            access_token = secrets.token_urlsafe(32)
+            previous_tokens = dict(self._tokens)
+            previous_refresh_tokens = dict(self._refresh_tokens)
+            if len(self._tokens) >= self.MAX_TOKENS:
+                oldest_hash = next(iter(self._tokens))
+                self._tokens.pop(oldest_hash, None)
+            token_hash = hashlib.sha256(access_token.encode("ascii")).hexdigest()
+            self._tokens[token_hash] = {
+                "client_id": record["client_id"],
+                "scope": granted_scope,
+                "expires_at": now + ttl,
+            }
+            # Persistent Linking (Google Connected Apps OAuth 2.1): keep the same
+            # refresh_token without rotating it and extend its backend expiration.
+            self._refresh_tokens[refresh_hash] = {
+                "client_id": record["client_id"],
+                "scope": record["scope"],
+                "expires_at": now + refresh_ttl,
+            }
+            try:
+                self._persist_tokens_locked()
+            except Exception as exc:
+                self._tokens = previous_tokens
+                self._refresh_tokens = previous_refresh_tokens
+                logger.error("Could not persist refreshed standalone OAuth token: %s", exc)
+                return 500, {"error": "server_error", "error_description": "Could not persist access token."}
+            return 200, {
+                "access_token": access_token,
+                "token_type": "Bearer",
+                "expires_in": ttl,
+                "refresh_token": refresh_token,
+                "scope": granted_scope,
             }
 
     def validate_access_token(self, token: str) -> bool:
@@ -2118,24 +2254,33 @@ class StandaloneMCPHandler(BaseHTTPRequestHandler):
             client_id = basic_client_id
             client_secret = basic_client_secret
 
-        if params.get("grant_type") != "authorization_code":
-            self._send_oauth_json(
-                400,
-                {
-                    "error": "unsupported_grant_type",
-                    "error_description": "Only grant_type=authorization_code is supported.",
-                },
+        grant_type = params.get("grant_type")
+        if grant_type == "authorization_code":
+            status, result = self.oauth_store.exchange_code(
+                code=params.get("code", ""),
+                code_verifier=params.get("code_verifier", ""),
+                client_id=client_id,
+                redirect_uri=params.get("redirect_uri", ""),
+                client_secret=client_secret,
             )
+            self._send_oauth_json(status, result)
             return
-
-        status, result = self.oauth_store.exchange_code(
-            code=params.get("code", ""),
-            code_verifier=params.get("code_verifier", ""),
-            client_id=client_id,
-            redirect_uri=params.get("redirect_uri", ""),
-            client_secret=client_secret,
+        if grant_type == "refresh_token":
+            status, result = self.oauth_store.refresh_access_token(
+                refresh_token=params.get("refresh_token", ""),
+                client_id=client_id,
+                client_secret=client_secret,
+                scope=params.get("scope", ""),
+            )
+            self._send_oauth_json(status, result)
+            return
+        self._send_oauth_json(
+            400,
+            {
+                "error": "unsupported_grant_type",
+                "error_description": "Supported grant_type values are authorization_code and refresh_token.",
+            },
         )
-        self._send_oauth_json(status, result)
 
     def do_POST(self) -> None:  # noqa: N802 - http.server API
         if not self._request_allowed():
