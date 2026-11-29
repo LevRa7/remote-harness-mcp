@@ -205,7 +205,7 @@ Every answer was produced by `system_vitals`, `device_info`, `device_capture` an
 
 ## 🛠️ What Gemini can do on your machine (MCP tools)
 
-**37 tools on the node (`ALL_TOOLS`), 38 through the gateway.** Every one of them runs on your machine under your own user account — the gateway only carries the calls. The two extra ones in bridge mode are the confirmed twins `system_change` (install/remove) and `system_write` (write into a system path); a standalone node does not have them. To save LLM context tokens, `tools/list` supports toolset profiles via `MESH_TOOLSETS` (`all`, `core`, `git`, `web`, `device`, `admin`) and a platform auto-profile (non-Android desktop nodes hide phone-only `device_capture` and `device_messages` by default, advertising 34 tools unless `MESH_DEVICE=1` or `MESH_TOOLSETS=all`).
+**38 tools on the node (`ALL_TOOLS`), 40 through the gateway.** Every one of them runs on your machine under your own user account — the gateway only carries the calls. The two extra ones in bridge mode are the confirmed twins `system_change` (install/remove) and `system_write` (write into a system path); a standalone node does not have them. To save LLM context tokens, `tools/list` supports toolset profiles via `MESH_TOOLSETS` (`all`, `core`, `git`, `web`, `device`, `admin`) and a platform auto-profile (non-Android desktop nodes hide phone-only `device_capture` and `device_messages` by default, advertising 34 tools unless `MESH_DEVICE=1` or `MESH_TOOLSETS=all`).
 
 ### Which calls ask for your confirmation
 
