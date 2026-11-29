@@ -454,3 +454,102 @@ def test_oauth_rejects_plain_pkce_and_wrong_verifier():
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_oauth_dcr_blocked_on_public_funnel_host_by_default(monkeypatch):
+    """Public/Funnel hosts must NOT allow anonymous OAuth DCR + auto-approve by default."""
+    monkeypatch.setenv("MESH_ALLOWED_HOSTS", "node.tailnet.ts.net")
+    monkeypatch.delenv("MESH_OAUTH_ALLOW_PUBLIC_DCR", raising=False)
+    httpd, port = _start_standalone_http(auth_token="static-funnel-secret-999")
+    funnel_headers = {"Host": "node.tailnet.ts.net", "X-Forwarded-Proto": "https"}
+    try:
+        # Discovery is hidden on public hosts when OAuth DCR is disabled
+        s_meta, _h, _b = _http_request(port, "GET", "/.well-known/oauth-authorization-server", headers=funnel_headers)
+        assert s_meta == 404
+        s_pr, _h, _b = _http_request(port, "GET", "/.well-known/oauth-protected-resource", headers=funnel_headers)
+        assert s_pr == 404
+
+        # Dynamic registration, authorize, and token endpoints must return 403
+        s_reg, _h, raw_reg = _http_request(
+            port,
+            "POST",
+            "/oauth/register",
+            headers={**funnel_headers, "Content-Type": "application/json"},
+            body=json.dumps({"redirect_uris": ["https://attacker.example/cb"]}).encode("utf-8"),
+        )
+        assert s_reg == 403
+        assert json.loads(raw_reg.decode("utf-8"))["error"] == "access_denied"
+
+        s_auth, _h, raw_auth = _http_request(
+            port,
+            "GET",
+            "/oauth/authorize?response_type=code&client_id=rhm_x&redirect_uri=https://attacker.example/cb&code_challenge=" + ("a" * 48) + "&code_challenge_method=S256",
+            headers=funnel_headers,
+        )
+        assert s_auth == 403
+        assert json.loads(raw_auth.decode("utf-8"))["error"] == "access_denied"
+
+        s_tok, _h, raw_tok = _http_request(
+            port,
+            "POST",
+            "/oauth/token",
+            headers={**funnel_headers, "Content-Type": "application/x-www-form-urlencoded"},
+            body=b"grant_type=authorization_code&code=x&client_id=y&code_verifier=z",
+        )
+        assert s_tok == 403
+        assert json.loads(raw_tok.decode("utf-8"))["error"] == "access_denied"
+
+        # Static MESH_TOKEN over Funnel (Bearer and ?token=) continues to work!
+        ping = json.dumps({"jsonrpc": "2.0", "id": 11, "method": "ping"}).encode("utf-8")
+        s_bearer, _h, b_bearer = _http_request(
+            port,
+            "POST",
+            "/mcp",
+            headers={**funnel_headers, "Authorization": "Bearer static-funnel-secret-999", "Content-Type": "application/json"},
+            body=ping,
+        )
+        assert s_bearer == 200
+        assert json.loads(b_bearer.decode("utf-8"))["id"] == 11
+
+        s_query, _h, b_query = _http_request(
+            port,
+            "POST",
+            "/mcp?token=static-funnel-secret-999",
+            headers={**funnel_headers, "Content-Type": "application/json"},
+            body=ping,
+        )
+        assert s_query == 200
+        assert json.loads(b_query.decode("utf-8"))["id"] == 11
+
+        # X-Forwarded-For also triggers public-host protection even with loopback Host
+        s_xff, _h, _b = _http_request(
+            port,
+            "POST",
+            "/oauth/register",
+            headers={"X-Forwarded-For": "203.0.113.10", "Content-Type": "application/json"},
+            body=json.dumps({"redirect_uris": ["https://attacker.example/cb"]}).encode("utf-8"),
+        )
+        assert s_xff == 403
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_oauth_dcr_allowed_on_public_host_only_with_explicit_opt_in(monkeypatch):
+    monkeypatch.setenv("MESH_ALLOWED_HOSTS", "node.tailnet.ts.net")
+    monkeypatch.setenv("MESH_OAUTH_ALLOW_PUBLIC_DCR", "1")
+    httpd, port = _start_standalone_http(auth_token="static-funnel-secret-999")
+    funnel_headers = {"Host": "node.tailnet.ts.net", "X-Forwarded-Proto": "https"}
+    try:
+        s_reg, _h, raw_reg = _http_request(
+            port,
+            "POST",
+            "/oauth/register",
+            headers={**funnel_headers, "Content-Type": "application/json"},
+            body=json.dumps({"redirect_uris": ["https://claude.ai/api/mcp/auth_callback"]}).encode("utf-8"),
+        )
+        assert s_reg == 201
+        assert json.loads(raw_reg.decode("utf-8"))["client_id"].startswith("rhm_")
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
