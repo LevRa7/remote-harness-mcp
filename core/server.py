@@ -1238,6 +1238,32 @@ class StandaloneMCPHandler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin") or ""
         return origin_allowed(origin, self.bind_host, self.bind_port)
 
+    def _is_public_host_request(self) -> bool:
+        """True when the request arrived via a public host (Funnel, Quick Tunnel, or reverse proxy)."""
+        host, _port = _split_host_header(self.headers.get("Host", ""))
+        if host and host in allowed_public_hosts():
+            return True
+        if self.headers.get("X-Forwarded-For") or self.headers.get("X-Forwarded-Host"):
+            return True
+        return False
+
+    def _oauth_dcr_allowed_for_request(self) -> bool:
+        """Block unauthenticated OAuth DCR on public/proxied hosts by default.
+
+        Loopback-only requests remain allowed for local MCP clients and tests.
+        Public hosts (Tailscale Funnel, Quick Tunnel, reverse proxy) must not
+        auto-issue bearer tokens to anonymous callers unless the operator
+        explicitly opts in via ``MESH_OAUTH_ALLOW_PUBLIC_DCR=1``.
+        """
+        if not self._is_public_host_request():
+            return True
+        return (os.environ.get("MESH_OAUTH_ALLOW_PUBLIC_DCR") or "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+
     def _send_headers(self, status: int, content_type: str = "application/json") -> None:
         self.send_response(status)
         self._cors_headers()
@@ -1535,8 +1561,26 @@ class StandaloneMCPHandler(BaseHTTPRequestHandler):
             )
             self._stream_sse(announce_endpoint=(path == "/sse"))
         elif path == "/.well-known/oauth-authorization-server":
+            if not self._oauth_dcr_allowed_for_request():
+                self._send_json(
+                    404,
+                    {
+                        "error": "oauth_disabled",
+                        "message": "Unauthenticated OAuth DCR is disabled on public hosts; use MESH_TOKEN auth.",
+                    },
+                )
+                return
             self._send_json(200, self.oauth_store.metadata(self._public_base()))
         elif path == "/.well-known/oauth-protected-resource":
+            if not self._oauth_dcr_allowed_for_request():
+                self._send_json(
+                    404,
+                    {
+                        "error": "oauth_disabled",
+                        "message": "Unauthenticated OAuth DCR is disabled on public hosts; use MESH_TOKEN auth.",
+                    },
+                )
+                return
             base = self._public_base().rstrip("/")
             self._send_json(
                 200,
@@ -1547,6 +1591,15 @@ class StandaloneMCPHandler(BaseHTTPRequestHandler):
                 },
             )
         elif path == "/oauth/authorize":
+            if not self._oauth_dcr_allowed_for_request():
+                self._send_oauth_json(
+                    403,
+                    {
+                        "error": "access_denied",
+                        "error_description": "Unauthenticated OAuth DCR is disabled on public hosts. Use MESH_TOKEN auth or set MESH_OAUTH_ALLOW_PUBLIC_DCR=1.",
+                    },
+                )
+                return
             self._handle_oauth_authorize()
         elif path.startswith("/.well-known/"):
             self._send_json(404, {"error": "not_found", "auth": "oauth2.1"})
@@ -1700,9 +1753,27 @@ class StandaloneMCPHandler(BaseHTTPRequestHandler):
 
         path = self._clean_path()
         if path == "/oauth/register":
+            if not self._oauth_dcr_allowed_for_request():
+                self._send_oauth_json(
+                    403,
+                    {
+                        "error": "access_denied",
+                        "error_description": "Dynamic OAuth client registration is disabled on public hosts. Use MESH_TOKEN auth or set MESH_OAUTH_ALLOW_PUBLIC_DCR=1.",
+                    },
+                )
+                return
             self._handle_oauth_register()
             return
         if path == "/oauth/token":
+            if not self._oauth_dcr_allowed_for_request():
+                self._send_oauth_json(
+                    403,
+                    {
+                        "error": "access_denied",
+                        "error_description": "Unauthenticated OAuth DCR is disabled on public hosts. Use MESH_TOKEN auth or set MESH_OAUTH_ALLOW_PUBLIC_DCR=1.",
+                    },
+                )
+                return
             self._handle_oauth_token()
             return
         if path not in _JSONRPC_POST_PATHS:
