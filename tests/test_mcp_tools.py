@@ -119,6 +119,7 @@ def test_tools_surface_contains_all_tools():
         "serve_dir",
         "share_list",
         "unshare",
+        "share_gdrive",
     ]
     for spec in mcp_tools.TOOLS:
         assert spec["description"]

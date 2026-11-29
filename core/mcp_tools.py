@@ -105,6 +105,10 @@ try:  # pragma: no cover - core/web_share.py is optional
     from core import web_share as _web_share  # type: ignore
 except Exception:  # pragma: no cover
     _web_share = None  # type: ignore
+try:  # pragma: no cover - core/gdrive_transfer.py is optional
+    from core import gdrive_transfer as _gdrive_transfer  # type: ignore
+except Exception:  # pragma: no cover
+    _gdrive_transfer = None  # type: ignore
 # Optional for the same reason: a checkout that predates read_media must still serve
 # every other tool instead of failing to import at all.
 try:  # pragma: no cover - the file ships with the node
@@ -595,6 +599,7 @@ _READ_ONLY_SELF_GUARDED = frozenset({
     "run_script",
     "fs_index",
     "share_file",
+    "share_gdrive",
     "serve_dir",
     "unshare",
     "job_kill",
@@ -3891,6 +3896,19 @@ def _tool_share_file(args: Dict[str, Any]) -> Dict[str, Any]:
     return _web_share.share_file(args.get("path"), args.get("name"), args.get("overwrite", False))
 
 
+def _tool_share_gdrive(args: Dict[str, Any]) -> Dict[str, Any]:
+    if _read_only_active():
+        return {"error": "MESH_READ_ONLY is set: uploading files to Google Drive is disabled on this node"}
+    if _gdrive_transfer is None:
+        return {"error": "Google Drive transfer is unavailable on this node: core/gdrive_transfer.py is missing."}
+    return _gdrive_transfer.share_gdrive(
+        file_path=args.get("path"),
+        folder_name=args.get("folder_name") or _gdrive_transfer.TRANSFER_FOLDER_NAME,
+        action=args.get("action") or "upload",
+        max_age_hours=float(args.get("max_age_hours", 24.0)),
+    )
+
+
 def _tool_serve_dir(args: Dict[str, Any]) -> Dict[str, Any]:
     if _read_only_active():
         return {"error": "MESH_READ_ONLY is set: publishing directories is disabled on this node"}
@@ -4457,6 +4475,7 @@ TOOL_ANNOTATIONS: Dict[str, Dict[str, Any]] = {
     "device_messages": _ANNOTATIONS_LOCAL_WRITE,
     # --- publishing something on the internet -------------------------------
     "share_file": _ANNOTATIONS_PUBLISH,
+    "share_gdrive": _ANNOTATIONS_PUBLISH,
     "serve_dir": _ANNOTATIONS_PUBLISH,
     # Revoking a share stops a local server and removes a copy the operator can
     # publish again; it reaches nowhere on its own, so it is ordinary local work.
@@ -4924,6 +4943,25 @@ TOOLS: List[Dict[str, Any]] = [
         "description": "Stop public share and revoke URL.",
         "inputSchema": _schema({"name": {"type": "string"}}, ["name"]),
     },
+    {
+        "name": "share_gdrive",
+        "title": "Share File via Google Drive",
+        "description": (
+            "Upload one local file to the user's Google Drive (_remote_harness_transfer) "
+            "via OAuth 2.0 Device Flow (drive.file scope) and return file_id. "
+            "If status='auth_required', show verification_url and user_code to the user, "
+            "wait for approval, then retry. Supports action='upload'|'cleanup'|'logout'."
+        ),
+        "inputSchema": _schema(
+            {
+                "path": {"type": "string"},
+                "folder_name": {"type": "string"},
+                "action": {"type": "string", "enum": ["upload", "cleanup", "logout"]},
+                "max_age_hours": {"type": "number"},
+            },
+            [],
+        ),
+    },
 ]
 
 
@@ -5012,7 +5050,7 @@ TOOLSET_GROUPS: Dict[str, FrozenSet[str]] = {
         "run_job", "job_output", "job_kill", "job_list",
     }),
     "git": frozenset({"git_status", "git_diff"}),
-    "web": frozenset({"fetch_url", "share_file", "serve_dir", "share_list", "unshare"}),
+    "web": frozenset({"fetch_url", "share_file", "share_gdrive", "serve_dir", "share_list", "unshare"}),
     "device": frozenset({"device_info", "device_control", "device_capture", "device_messages"}),
     "admin": frozenset({"mesh_update", "node_control", "schedule", "goal"}),
 }
@@ -5116,6 +5154,7 @@ _HANDLERS: Dict[str, Callable[[Dict[str, Any]], Any]] = {
     "job_kill": _tool_job_kill,
     "job_list": _tool_job_list,
     "share_file": _tool_share_file,
+    "share_gdrive": _tool_share_gdrive,
     "serve_dir": _tool_serve_dir,
     "share_list": _tool_share_list,
     "unshare": _tool_unshare,
