@@ -1680,6 +1680,13 @@ def _tool_screen_capture(args: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _tool_desktop_input(args: Dict[str, Any]) -> Dict[str, Any]:
+    """Simulate mouse and keyboard input on an interactive desktop session."""
+    from core import desktop_input
+
+    return desktop_input.execute_desktop_input(args)
+
+
 # ---------------------------------------------------------------------------
 # Device branch: report and control the device the node itself runs on
 # ---------------------------------------------------------------------------
@@ -4469,6 +4476,7 @@ TOOL_ANNOTATIONS: Dict[str, Dict[str, Any]] = {
     # A screenshot writes one PNG (in the node's cache unless a path is given) and
     # changes nothing else on the host: ordinary local work, never destructive.
     "screen_capture": _ANNOTATIONS_LOCAL_WRITE,
+    "desktop_input": _ANNOTATIONS_LOCAL_WRITE,
     # --- device branch: the node's own phone or laptop -----------------------
     # Reading the device changes nothing; every action tool is ordinary local
     # work, camera and SMS included. Nothing here installs, removes or replaces
@@ -4525,6 +4533,31 @@ TOOLS: List[Dict[str, Any]] = [
         "title": "Screen Capture",
         "description": "Save desktop PNG screenshot on host.",
         "inputSchema": _schema({"path": {"type": "string"}}),
+    },
+    {
+        "name": "desktop_input",
+        "title": "Desktop Input",
+        "description": "Simulate mouse clicks, drag, scroll, and keyboard input on Windows desktop.",
+        "inputSchema": _schema(
+            {
+                "action": {
+                    "type": "string",
+                    "enum": ["get_cursor", "move", "click", "drag", "scroll", "type_text", "key_press"],
+                },
+                "x": {"type": "integer"},
+                "y": {"type": "integer"},
+                "to_x": {"type": "integer"},
+                "to_y": {"type": "integer"},
+                "button": {"type": "string", "enum": ["left", "right", "middle"]},
+                "count": {"type": "integer"},
+                "delta_y": {"type": "integer"},
+                "delta_x": {"type": "integer"},
+                "text": {"type": "string"},
+                "key": {"type": "string"},
+                "keys": {"type": "array", "items": {"type": "string"}},
+            },
+            ["action"],
+        ),
     },
     {
         "name": "get_orchestration_skill",
@@ -5061,7 +5094,7 @@ VALID_TOOLSETS: FrozenSet[str] = frozenset({"all", "core", "git", "web", "device
 
 TOOLSET_GROUPS: Dict[str, FrozenSet[str]] = {
     "core": frozenset({
-        "mesh_status", "system_info", "system_vitals", "screen_capture",
+        "mesh_status", "system_info", "system_vitals", "screen_capture", "desktop_input",
         "get_orchestration_skill", "list_dir", "bash_exec", "read_file",
         "read_media", "write_file", "edit_file", "grep_search", "glob_find",
         "win_places", "batch_read", "batch_edit", "run_script", "fs_index",
@@ -5149,6 +5182,7 @@ _HANDLERS: Dict[str, Callable[[Dict[str, Any]], Any]] = {
     "system_info": _tool_system_info,
     "system_vitals": _tool_system_vitals,
     "screen_capture": _tool_screen_capture,
+    "desktop_input": _tool_desktop_input,
     "device_info": _tool_device_info,
     "device_control": _tool_device_control,
     "device_capture": _tool_device_capture,

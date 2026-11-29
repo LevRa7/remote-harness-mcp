@@ -1,0 +1,96 @@
+"""Tests for native desktop_input tool registration, guards, and coordinate/input logic."""
+
+from __future__ import annotations
+
+import os
+
+from core import desktop_input, mcp_tools
+
+
+def test_desktop_input_registered_in_core_toolset_and_annotations():
+    names = {t["name"] for t in mcp_tools.TOOLS}
+    assert "desktop_input" in names
+    assert "desktop_input" in mcp_tools.TOOLSET_GROUPS["core"]
+    assert "desktop_input" in mcp_tools.TOOL_ANNOTATIONS
+    hints = mcp_tools.TOOL_ANNOTATIONS["desktop_input"]
+    assert hints["readOnlyHint"] is False
+    assert hints["destructiveHint"] is False
+
+
+def test_desktop_input_blocked_in_read_only_mode(monkeypatch):
+    monkeypatch.setattr(mcp_tools, "_read_only_active", lambda: True)
+    result = mcp_tools.call_tool("desktop_input", {"action": "click", "x": 10, "y": 10})
+    assert isinstance(result, dict)
+    assert "error" in result
+    assert "read" in result["error"].lower()
+
+
+def test_to_absolute_coords_clamps_and_normalizes_virtual_desktop():
+    bounds = (-1920, 0, 3840, 1080)
+    assert desktop_input.to_absolute_coords(-1920, 0, bounds) == (0, 0)
+    assert desktop_input.to_absolute_coords(1919, 1079, bounds) == (65535, 65535)
+    assert desktop_input.to_absolute_coords(-5000, -100, bounds) == (0, 0)
+    assert desktop_input.to_absolute_coords(9999, 9999, bounds) == (65535, 65535)
+
+
+def test_resolve_vk_supports_modifiers_letters_digits_and_aliases():
+    assert desktop_input.resolve_vk("ctrl") == 0x11
+    assert desktop_input.resolve_vk("Enter") == 0x0D
+    assert desktop_input.resolve_vk("esc") == 0x1B
+    assert desktop_input.resolve_vk("a") == ord("A")
+    assert desktop_input.resolve_vk("5") == ord("5")
+    assert desktop_input.resolve_vk("f12") == 0x7B
+    assert desktop_input.resolve_vk("not_a_real_key") is None
+
+
+def test_execute_desktop_input_validates_arguments():
+    class _DummyUser32:
+        def GetSystemMetrics(self, idx: int) -> int:
+            return {76: 0, 77: 0, 78: 1920, 79: 1080}.get(idx, 0)
+
+    dummy = _DummyUser32()
+    assert "error" in desktop_input.execute_desktop_input({"action": "bogus"}, user32=dummy)
+    assert "error" in desktop_input.execute_desktop_input({"action": "click", "x": 10}, user32=dummy)
+    assert "error" in desktop_input.execute_desktop_input(
+        {"action": "click", "x": 10, "y": 10, "button": "side"}, user32=dummy
+    )
+    assert "error" in desktop_input.execute_desktop_input({"action": "scroll", "delta_y": 0}, user32=dummy)
+    assert "error" in desktop_input.execute_desktop_input({"action": "type_text", "text": ""}, user32=dummy)
+    assert "error" in desktop_input.execute_desktop_input(
+        {"action": "key_press", "keys": ["ctrl", "unknown_xyz"]}, user32=dummy
+    )
+
+
+def test_execute_desktop_input_sends_expected_events_on_windows(monkeypatch):
+    if os.name != "nt":
+        return
+
+    sent_batches: list[int] = []
+
+    class _FakeUser32:
+        def SetProcessDpiAwarenessContext(self, _ctx):
+            return 1
+
+        def GetSystemMetrics(self, idx: int) -> int:
+            return {76: 0, 77: 0, 78: 1920, 79: 1080}.get(idx, 0)
+
+        def SendInput(self, count: int, _arr, _size: int) -> int:
+            sent_batches.append(count)
+            return count
+
+    fake = _FakeUser32()
+    res_click = desktop_input.execute_desktop_input(
+        {"action": "click", "x": 100, "y": 200, "button": "left", "count": 2},
+        user32=fake,
+    )
+    assert res_click["ok"] is True
+    assert res_click["count"] == 2
+    assert sent_batches[-1] == 5  # move + 2*(down+up)
+
+    res_type = desktop_input.execute_desktop_input({"action": "type_text", "text": "你好A"}, user32=fake)
+    assert res_type == {"ok": True, "action": "type_text", "chars": 3}
+    assert sent_batches[-1] == 6  # 3 BMP UTF-16 code units * (down+up)
+
+    res_key = desktop_input.execute_desktop_input({"action": "key_press", "keys": ["ctrl", "c"]}, user32=fake)
+    assert res_key == {"ok": True, "action": "key_press", "keys": ["ctrl", "c"]}
+    assert sent_batches[-1] == 4  # ctrl down, c down, c up, ctrl up
