@@ -606,10 +606,10 @@ https://<имя-вашего-узла>.<ваш-tailnet>.ts.net/sse?token=<ваш
 где не хочется ничего клонировать:
 
 ```powershell
-.\RemoteHarnessMCP-Setup-0.7.2.exe            # открыть визуальный установщик
-.\RemoteHarnessMCP-Setup-0.7.2.exe -Lang ru   # начать на русском
-.\RemoteHarnessMCP-Setup-0.7.2.exe -SelfTest  # самопроверка без окна, печатает JSON
-.\RemoteHarnessMCP-Setup-0.7.2.exe --version  # показать версию
+.\RemoteHarnessMCP-Setup-0.7.3.exe            # открыть визуальный установщик
+.\RemoteHarnessMCP-Setup-0.7.3.exe -Lang ru   # начать на русском
+.\RemoteHarnessMCP-Setup-0.7.3.exe -SelfTest  # самопроверка без окна, печатает JSON
+.\RemoteHarnessMCP-Setup-0.7.3.exe --version  # показать версию
 ```
 
 Внутри него лежат мастер, `install.ps1`, `core/` и `install.sh`; он распаковывает их в
