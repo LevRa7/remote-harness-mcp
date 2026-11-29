@@ -912,6 +912,63 @@ def _wait_standalone_health(port: int, timeout: float = 10.0) -> bool:
     return _probe_health(port)
 
 
+def _windows_node_pids(mode: str, creation: int) -> List[int]:
+    """Return PIDs of running node python/cmd wrapper processes on Windows."""
+    target_pattern = r"core\.server" if mode == "standalone" else r"core\.agent"
+    query_ps = (
+        f"Get-CimInstance Win32_Process | "
+        f"Where-Object {{ $_.CommandLine -match '{target_pattern}' "
+        f"-and $_.Name -match '^(python|cmd)' -and $_.ProcessId -ne {os.getpid()} }} | "
+        f"Select-Object -ExpandProperty ProcessId"
+    )
+    res = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", query_ps],
+        capture_output=True, text=True, timeout=15, creationflags=creation,
+    )
+    pids: List[int] = []
+    for line in (res.stdout or "").splitlines():
+        token = line.strip()
+        if token.isdigit():
+            pids.append(int(token))
+    return pids
+
+
+def _stop_windows_node_processes(mode: str, creation: int) -> Tuple[bool, List[int], str]:
+    """Stop running Windows node python + cmd.exe wrapper processes and verify exit."""
+    try:
+        old_pids = _windows_node_pids(mode, creation)
+    except Exception as exc:
+        return False, [], f"failed to inspect running node: {exc}"
+    if not old_pids:
+        return True, [], ""
+
+    pid_csv = ",".join(str(pid) for pid in old_pids)
+    stop_ps = f"Stop-Process -Id {pid_csv} -Force -ErrorAction Stop"
+    try:
+        res = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", stop_ps],
+            capture_output=True, text=True, timeout=15, creationflags=creation,
+        )
+    except Exception as exc:
+        return False, old_pids, f"failed to stop running node: {exc}"
+
+    deadline = time.monotonic() + 3.0
+    remaining = old_pids
+    while time.monotonic() < deadline:
+        try:
+            current = set(_windows_node_pids(mode, creation))
+            remaining = [pid for pid in old_pids if pid in current]
+            if not remaining:
+                return True, old_pids, ""
+        except Exception:
+            break
+        time.sleep(0.25)
+
+    detail = (res.stderr or res.stdout or "").strip().splitlines()
+    hint = detail[0][:120] if detail else "access denied or process still alive (try elevated terminal)"
+    return False, old_pids, f"could not stop PID(s) {','.join(str(x) for x in remaining)}: {hint}"
+
+
 def _restart_windows_service(mode: str, port: int, directory: str) -> Tuple[bool, str]:
     creation = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     # 1. Machine-wide Windows service install
@@ -932,21 +989,11 @@ def _restart_windows_service(mode: str, port: int, directory: str) -> Tuple[bool
                 continue
 
     # 2. Per-user standalone node (rhm-node.vbs in Startup) or tunnel node
-    target_pattern = r"core\.server" if mode == "standalone" else r"core\.agent"
-    stop_ps = (
-        f"Get-CimInstance Win32_Process | "
-        f"Where-Object {{ $_.CommandLine -match '{target_pattern}' -and $_.Name -match '^python' -and $_.ProcessId -ne {os.getpid()} }} | "
-        f"ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
-    )
-    try:
-        subprocess.run(
-            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", stop_ps],
-            capture_output=True, text=True, timeout=15, creationflags=creation,
-        )
-    except Exception as exc:
-        return False, f"failed to stop running node: {exc}"
+    stopped, old_pids, err = _stop_windows_node_processes(mode, creation)
+    if not stopped:
+        return False, err
 
-    time.sleep(1.0)
+    time.sleep(0.6)
     appdata = os.environ.get("APPDATA") or ""
     vbs_candidates = [
         os.path.join(appdata, "Microsoft", "Windows", "Start Menu", "Programs", "Startup", "rhm-node.vbs"),
@@ -959,7 +1006,9 @@ def _restart_windows_service(mode: str, port: int, directory: str) -> Tuple[bool
                 _ALIVE_CACHE.clear()
                 if mode == "standalone":
                     if _wait_standalone_health(port, timeout=10.0):
-                        return True, f"restarted (online :{port})"
+                        new_pids = [pid for pid in _windows_node_pids(mode, creation) if pid not in set(old_pids)]
+                        pid_note = f", PID {new_pids[0]}" if new_pids else ""
+                        return True, f"restarted (online :{port}{pid_note})"
                     return False, f"launched {os.path.basename(vbs)}, but 127.0.0.1:{port} did not answer /health yet"
                 return True, f"restarted via {os.path.basename(vbs)}"
             except Exception as exc:
@@ -1050,21 +1099,11 @@ def _stop_windows_service(mode: str, directory: str) -> Tuple[bool, str]:
             except Exception:
                 continue
 
-    target_pattern = r"core\.server" if mode == "standalone" else r"core\.agent"
-    stop_ps = (
-        f"Get-CimInstance Win32_Process | "
-        f"Where-Object {{ $_.CommandLine -match '{target_pattern}' -and $_.Name -match '^python' -and $_.ProcessId -ne {os.getpid()} }} | "
-        f"ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
-    )
-    try:
-        subprocess.run(
-            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", stop_ps],
-            capture_output=True, text=True, timeout=15, creationflags=creation,
-        )
-        _ALIVE_CACHE.clear()
-        return True, "node stopped"
-    except Exception as exc:
-        return False, f"failed to stop node: {exc}"
+    stopped, _old_pids, err = _stop_windows_node_processes(mode, creation)
+    _ALIVE_CACHE.clear()
+    if not stopped:
+        return False, err
+    return True, "node stopped"
 
 
 def _stop_posix_service(mode: str, directory: str) -> Tuple[bool, str]:
