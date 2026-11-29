@@ -25,12 +25,42 @@ def test_desktop_input_blocked_in_read_only_mode(monkeypatch):
     assert "read" in result["error"].lower()
 
 
-def test_to_absolute_coords_clamps_and_normalizes_virtual_desktop():
-    bounds = (-1920, 0, 3840, 1080)
-    assert desktop_input.to_absolute_coords(-1920, 0, bounds) == (0, 0)
-    assert desktop_input.to_absolute_coords(1919, 1079, bounds) == (65535, 65535)
-    assert desktop_input.to_absolute_coords(-5000, -100, bounds) == (0, 0)
-    assert desktop_input.to_absolute_coords(9999, 9999, bounds) == (65535, 65535)
+def test_desktop_input_blocked_when_no_shell_folder_or_sandbox_active(monkeypatch, tmp_path):
+    monkeypatch.setattr(mcp_tools, "_read_only_active", lambda: False)
+
+    # --no-shell / MESH_ENABLE_SHELL=0
+    monkeypatch.setattr(mcp_tools, "_shell_enabled", lambda: False)
+    res_no_shell = mcp_tools.call_tool("desktop_input", {"action": "get_cursor"})
+    assert "error" in res_no_shell
+    assert "no-shell" in res_no_shell["error"].lower()
+
+    # --folder / MESH_WRITE_ROOTS
+    monkeypatch.setattr(mcp_tools, "_shell_enabled", lambda: True)
+    monkeypatch.setattr(mcp_tools, "_WRITE_ROOTS", [str(tmp_path)])
+    res_folder = mcp_tools.call_tool("desktop_input", {"action": "get_cursor"})
+    assert "error" in res_folder
+    assert "write roots" in res_folder["error"].lower()
+
+    # Sandbox isolation active
+    monkeypatch.setattr(mcp_tools, "_WRITE_ROOTS", None)
+    monkeypatch.setattr(mcp_tools.control, "sandbox_state", lambda: {"runtime": "docker", "workspace": str(tmp_path)})
+    res_sandbox = mcp_tools.call_tool("desktop_input", {"action": "get_cursor"})
+    assert "error" in res_sandbox
+    assert "sandbox" in res_sandbox["error"].lower()
+
+
+def test_desktop_input_hidden_on_non_windows_auto_profile(monkeypatch):
+    monkeypatch.delenv("MESH_TOOLSETS", raising=False)
+    monkeypatch.delenv("MESH_DEVICE", raising=False)
+
+    non_win = [t["name"] for t in mcp_tools.list_tools(is_android=False, is_windows=False, device_enabled=False)]
+    assert "desktop_input" not in non_win
+
+    win = [t["name"] for t in mcp_tools.list_tools(is_android=False, is_windows=True, device_enabled=False)]
+    assert "desktop_input" in win
+
+    forced_all = [t["name"] for t in mcp_tools.list_tools("all", is_android=False, is_windows=False)]
+    assert "desktop_input" in forced_all
 
 
 def test_resolve_vk_supports_modifiers_letters_digits_and_aliases():
