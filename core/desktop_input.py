@@ -5,7 +5,11 @@ from __future__ import annotations
 import ctypes
 import os
 import time
-from ctypes import wintypes
+
+if os.name == "nt":
+    from ctypes import wintypes
+else:  # pragma: no cover - non-Windows hosts
+    wintypes = None  # type: ignore[assignment]
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 DESKTOP_INPUT_ACTIONS: Tuple[str, ...] = (

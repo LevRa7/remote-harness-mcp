@@ -94,3 +94,22 @@ def test_execute_desktop_input_sends_expected_events_on_windows(monkeypatch):
     res_key = desktop_input.execute_desktop_input({"action": "key_press", "keys": ["ctrl", "c"]}, user32=fake)
     assert res_key == {"ok": True, "action": "key_press", "keys": ["ctrl", "c"]}
     assert sent_batches[-1] == 4  # ctrl down, c down, c up, ctrl up
+def test_execute_desktop_input_returns_unavailable_on_non_windows(monkeypatch):
+    monkeypatch.setattr(desktop_input.os, "name", "posix")
+    res = desktop_input.execute_desktop_input({"action": "get_cursor"})
+    assert res["available"] is False
+    assert "windows" in res["error"].lower()
+
+
+def test_mesh_server_name_overrides_server_info_name(monkeypatch):
+    import json
+    from core import server
+
+    monkeypatch.setenv("MESH_SERVER_NAME", "remote_harness_mcp_dev")
+    srv = server.RemoteHarnessMCPServer()
+    assert srv.name == "remote_harness_mcp_dev"
+    status, resp = srv.handle_jsonrpc(
+        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}).encode("utf-8")
+    )
+    assert status == 200
+    assert resp["result"]["serverInfo"]["name"] == "remote_harness_mcp_dev"

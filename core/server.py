@@ -375,7 +375,7 @@ class RemoteHarnessMCPServer(object):
     PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 
     def __init__(self, name: str = "remote_harness_mcp") -> None:
-        self.name = name
+        self.name = (os.environ.get("MESH_SERVER_NAME") or name).strip() or name
         #: Streamable HTTP session id, echoed to clients that care (see the spec).
         self.session_id = secrets.token_hex(16)
         self.tools: Dict[str, Callable[..., Any]] = {}
