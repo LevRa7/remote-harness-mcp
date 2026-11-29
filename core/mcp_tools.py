@@ -1665,6 +1665,29 @@ def _tool_screen_capture(args: Dict[str, Any]) -> Dict[str, Any]:
 
 def _tool_desktop_input(args: Dict[str, Any]) -> Dict[str, Any]:
     """Simulate mouse and keyboard input on an interactive desktop session."""
+    if _read_only_active():
+        return {"error": READ_ONLY_ERROR}
+    if not _shell_enabled():
+        return {
+            "error": (
+                "desktop_input_disabled: desktop input is disabled when shell execution is "
+                "disabled (--no-shell / MESH_ENABLE_SHELL=0)."
+            )
+        }
+    if _WRITE_ROOTS is not None:
+        return {
+            "error": (
+                "desktop_input_disabled: desktop input is disabled when write roots are "
+                "restricted (--folder / MESH_WRITE_ROOTS)."
+            )
+        }
+    if control.sandbox_state():
+        return {
+            "error": (
+                "desktop_input_disabled: desktop input is disabled while sandbox isolation "
+                "is active."
+            )
+        }
     from core import desktop_input
 
     return desktop_input.execute_desktop_input(args)
@@ -5104,6 +5127,7 @@ TOOLSET_GROUPS: Dict[str, FrozenSet[str]] = {
 }
 
 _PHONE_ONLY_TOOLS: FrozenSet[str] = frozenset({"device_messages", "device_capture"})
+_WINDOWS_ONLY_TOOLS: FrozenSet[str] = frozenset({"desktop_input"})
 
 
 def _is_android_platform() -> bool:
@@ -5137,6 +5161,7 @@ def list_tools(
     toolsets: Any = None,
     *,
     is_android: Optional[bool] = None,
+    is_windows: Optional[bool] = None,
     device_enabled: Optional[bool] = None,
     include_extended: bool = True,
 ) -> List[Dict[str, Any]]:
@@ -5151,8 +5176,10 @@ def list_tools(
             allowed_names.update(TOOLSET_GROUPS.get(group, ()))
         return [spec for spec in pool if spec.get("name") in allowed_names]
 
-    # Auto-profile: on non-Android nodes hide phone-only tools unless MESH_DEVICE=1.
+    # Auto-profile: hide phone-only tools on non-Android nodes (unless MESH_DEVICE=1)
+    # and hide Windows-only tools (desktop_input) on non-Windows hosts.
     android = _is_android_platform() if is_android is None else bool(is_android)
+    windows = (os.name == "nt") if is_windows is None else bool(is_windows)
     if device_enabled is None:
         env_dev = os.environ.get("MESH_DEVICE")
         dev_forced = (_DEVICE_ENABLED is True) or (
@@ -5161,9 +5188,14 @@ def list_tools(
     else:
         dev_forced = bool(device_enabled)
 
-    if android or dev_forced:
+    hidden = set()
+    if not (android or dev_forced):
+        hidden.update(_PHONE_ONLY_TOOLS)
+    if not windows:
+        hidden.update(_WINDOWS_ONLY_TOOLS)
+    if not hidden:
         return list(pool)
-    return [spec for spec in pool if spec.get("name") not in _PHONE_ONLY_TOOLS]
+    return [spec for spec in pool if spec.get("name") not in hidden]
 
 
 # ---------------------------------------------------------------------------

@@ -110,8 +110,6 @@ MOUSEEVENTF_MIDDLEDOWN = 0x0020
 MOUSEEVENTF_MIDDLEUP = 0x0040
 MOUSEEVENTF_WHEEL = 0x0800
 MOUSEEVENTF_HWHEEL = 0x1000
-MOUSEEVENTF_ABSOLUTE = 0x8000
-MOUSEEVENTF_VIRTUALDESK = 0x4000
 
 KEYEVENTF_EXTENDEDKEY = 0x0001
 KEYEVENTF_KEYUP = 0x0002
@@ -190,24 +188,6 @@ def _virtual_screen_bounds(user32: Any) -> Tuple[int, int, int, int]:
     vw = int(user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)) or 1
     vh = int(user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)) or 1
     return vx, vy, vw, vh
-
-
-def to_absolute_coords(x: int, y: int, bounds: Tuple[int, int, int, int]) -> Tuple[int, int]:
-    """Convert virtual-screen pixel coordinates to Windows 0..65535 normalized coords."""
-    vx, vy, vw, vh = bounds
-    vw = max(1, vw)
-    vh = max(1, vh)
-    clamped_x = max(vx, min(vx + vw - 1, int(x)))
-    clamped_y = max(vy, min(vy + vh - 1, int(y)))
-    if vw == 1:
-        nx = 0
-    else:
-        nx = int(round(((clamped_x - vx) * 65535.0) / float(vw - 1)))
-    if vh == 1:
-        ny = 0
-    else:
-        ny = int(round(((clamped_y - vy) * 65535.0) / float(vh - 1)))
-    return nx, ny
 
 
 def resolve_vk(name: str) -> Optional[int]:
