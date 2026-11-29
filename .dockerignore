@@ -17,3 +17,10 @@ node_modules
 venv
 .venv
 npm
+.env*
+*.db
+*.key
+*.pem
+_scratch
+account/
+gateway.py

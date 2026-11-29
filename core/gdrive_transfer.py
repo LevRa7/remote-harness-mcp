@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import mimetypes
 import os
+import re
 import stat
 import tempfile
 import threading
@@ -865,15 +866,19 @@ def share_gdrive(
 
         # Batch / directory ZIP mode
         collected, default_stem = _collect_batch_files(file_path, paths, glob_pattern=glob_pattern or "*")
-        base_name = (archive_name or default_stem or "transfer").strip().replace(" ", "_")
+        raw_name = (archive_name or default_stem or "transfer").strip().replace("\\", "/")
+        base_name = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(raw_name)).strip("._-")
         if base_name.lower().endswith(".zip"):
-            base_name = base_name[:-4]
+            base_name = base_name[:-4].strip("._-")
+        if not base_name:
+            base_name = "transfer"
         chunk_groups = _split_even_chunks(collected, chunks=max(1, int(chunks or 1)))
 
         batches: List[Dict[str, Any]] = []
         uploaded_ids: List[str] = []
         with tempfile.TemporaryDirectory(prefix="rhm_gdrive_zip_") as tmp_dir:
             tmp_root = Path(tmp_dir)
+            tmp_root_resolved = tmp_root.resolve()
             total_chunks = len(chunk_groups)
             for idx, group in enumerate(chunk_groups, start=1):
                 zip_name = (
@@ -882,6 +887,7 @@ def share_gdrive(
                     else f"{base_name}_batch_{idx}_of_{total_chunks}.zip"
                 )
                 zip_path = tmp_root / zip_name
+                zip_path.resolve().relative_to(tmp_root_resolved)
                 _build_temp_zip(group, zip_path)
                 uploaded = _upload_file_to_drive(
                     access_token,

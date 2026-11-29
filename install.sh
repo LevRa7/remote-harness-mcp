@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-#  Remote Harness MCP - Universal Turnkey Installer (v0.1.2)
+#  Remote Harness MCP - Universal Turnkey Installer
 #  Bilingual: English (Default) & Russian, Device Detection, SSH & Autostart
 #  Targets: Linux, macOS, Windows (Git Bash) and Android/Termux (phone/tablet)
 # ==============================================================================
@@ -1074,11 +1074,11 @@ if [ ! -f "$SCRIPT_DIR/core/agent.py" ]; then
     # then died on "from core import platforms" before it could report a version.
     # tests/test_installer_bootstrap.py walks this list recursively and imports the
     # result, so neither failure can ship again.
-    for f in core/__init__.py core/agent.py core/agent_harness.py core/code_cache.py \
-             core/control.py core/device.py core/domain.py core/goal.py core/hooks.py core/mcp_tools.py core/menu.py core/paths.py \
-             core/policies.py core/policy.py core/rekey.py \
-             core/redact.py core/rescue.py core/sandbox.py core/schedule.py core/schemas.py core/server.py core/settings.py core/subagents.py core/termux.py core/landing.py \
-             core/triggers.py core/updater.py core/usage.py core/version.py core/vitals.py core/web_share.py core/gdrive_transfer.py core/web_settings.py \
+    for f in core/__init__.py core/agent.py \
+             core/control.py core/device.py core/domain.py core/goal.py core/mcp_tools.py core/menu.py core/paths.py \
+             core/policies.py core/rekey.py \
+             core/sandbox.py core/schedule.py core/server.py core/settings.py core/termux.py core/landing.py \
+             core/updater.py core/usage.py core/version.py core/vitals.py core/web_share.py core/gdrive_transfer.py core/web_settings.py \
              core/media.py core/doc_read.py core/fs_search.py core/fs_index.py core/tls.py \
              core/platforms/__init__.py core/platforms/base.py core/platforms/common.py \
              core/platforms/encoding.py core/platforms/png.py core/platforms/raster.py core/platforms/shell.py \
@@ -1686,8 +1686,27 @@ if [ -n "$SSH_TARGET" ]; then
         echo -e "Target Server: ${CYAN}${SSH_TARGET}${RESET} (port: ${SSH_PORT})"
     fi
 
-    SSH_BIN="ssh -o StrictHostKeyChecking=no"
-    SCP_BIN="scp -o StrictHostKeyChecking=no"
+    _is_safe_remote_arg() {
+        case "$1" in
+            ""|-*) return 1 ;;
+        esac
+        printf '%s' "$1" | grep -Eq '^[A-Za-z0-9._:@/-]+$'
+    }
+    if ! _is_safe_remote_arg "$SSH_TARGET"; then
+        echo -e "${RED}[!] Invalid SSH target: $SSH_TARGET${RESET}" >&2
+        exit 1
+    fi
+    if ! printf '%s' "$SSH_PORT" | grep -Eq '^[0-9]+$'; then
+        echo -e "${RED}[!] Invalid SSH port: $SSH_PORT${RESET}" >&2
+        exit 1
+    fi
+    if ! _is_safe_remote_arg "$LANG_CHOICE"; then
+        echo -e "${RED}[!] Invalid language value: $LANG_CHOICE${RESET}" >&2
+        exit 1
+    fi
+
+    SSH_BIN="ssh -o StrictHostKeyChecking=accept-new"
+    SCP_BIN="scp -o StrictHostKeyChecking=accept-new"
     if [ -n "$SSHPASS" ] && command -v sshpass >/dev/null 2>&1; then
         SSH_BIN="sshpass -e $SSH_BIN"
         SCP_BIN="sshpass -e $SCP_BIN"
@@ -1705,6 +1724,10 @@ if [ -n "$SSH_TARGET" ]; then
     # built-in default - which the target would now also record as its domain.
     REMOTE_DOMAIN_ARG=""
     if [ -n "$GATEWAY" ] && [ "$GATEWAY" != "$DOMAIN_PLACEHOLDER" ]; then
+        if ! _is_safe_remote_arg "$GATEWAY"; then
+            echo -e "${RED}[!] Invalid domain value: $GATEWAY${RESET}" >&2
+            exit 1
+        fi
         REMOTE_DOMAIN_ARG=" --domain=$GATEWAY"
     fi
     $SSH_BIN -p "$SSH_PORT" "$SSH_TARGET" "cd ~/remote-harness-mcp && bash install.sh --quick --lang=$LANG_CHOICE$REMOTE_DOMAIN_ARG"

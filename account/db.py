@@ -112,6 +112,11 @@ class Store:
                 existing = {row["name"] for row in conn.execute("PRAGMA table_info(auth_flows)")}
                 if column not in existing:
                     conn.execute(ddl)
+        if os.name == "posix" and os.path.exists(self.path):
+            try:
+                os.chmod(self.path, 0o600)
+            except OSError:
+                pass
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=5, check_same_thread=False)
@@ -217,24 +222,30 @@ class Store:
             )
 
     def consume_flow(self, state: str) -> Optional[Dict[str, Any]]:
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT * FROM auth_flows WHERE state=? AND used_at IS NULL AND expires_at > ?",
-                (state, now_iso()),
-            ).fetchone()
-            if row is None:
-                return None
-            conn.execute("UPDATE auth_flows SET used_at=? WHERE state=?", (now_iso(), state))
-            return dict(row)
-
-    # -- devices ----------------------------------------------------------
-    def device_count(self, tenant_id: str) -> int:
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT COUNT(*) AS n FROM devices WHERE tenant_id=? AND status='active'",
-                (tenant_id,),
-            ).fetchone()
-            return int(row["n"] if row else 0)
+        now = now_iso()
+        conn = self._connect()
+        try:
+            conn.isolation_level = None
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute(
+                    "UPDATE auth_flows SET used_at=? WHERE state=? AND used_at IS NULL AND expires_at > ?",
+                    (now, state, now),
+                )
+                if cur.rowcount != 1:
+                    conn.execute("ROLLBACK")
+                    return None
+                row = conn.execute(
+                    "SELECT * FROM auth_flows WHERE state=?",
+                    (state,),
+                ).fetchone()
+                conn.execute("COMMIT")
+                return dict(row) if row is not None else None
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        finally:
+            conn.close()
 
     # -- Google Drive tokens (encrypted payload; per account) -------------
     def save_google_tokens(self, account_id: str, payload: str, scopes: str) -> None:

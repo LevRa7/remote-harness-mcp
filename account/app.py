@@ -105,6 +105,36 @@ def _is_true(value: Any) -> bool:
     return str(value or "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def client_ip(request: Request) -> str:
+    """Resolve the caller's IP, honouring proxy headers only from MESH_TRUSTED_PROXIES.
+
+    Walks ``X-Forwarded-For`` from right to left and returns the first address
+    not in ``MESH_TRUSTED_PROXIES`` (falling back to ``X-Real-IP`` when XFF is
+    absent). Untrusted peers cannot spoof their own rate-limit bucket.
+    """
+    peer = request.client.host if request.client else "unknown"
+    trusted = {
+        item.strip()
+        for item in os.environ.get("MESH_TRUSTED_PROXIES", "").split(",")
+        if item.strip()
+    }
+    if trusted and peer in trusted:
+        forwarded = [
+            item.strip()
+            for item in (request.headers.get("x-forwarded-for") or "").split(",")
+            if item.strip()
+        ]
+        for addr in reversed(forwarded):
+            if addr not in trusted:
+                return addr
+        if forwarded:
+            return forwarded[0]
+        real_ip = (request.headers.get("x-real-ip") or "").strip()
+        if real_ip:
+            return real_ip
+    return peer
+
+
 def create_app(config: Optional[AccountConfig] = None,
                node_control: Any = None) -> Starlette:
     cfg = config or AccountConfig.from_env()
@@ -118,7 +148,7 @@ def create_app(config: Optional[AccountConfig] = None,
 
     def login_rate_limited(request: Request, bucket: str, limit: int = 20,
                            window: float = 60.0) -> bool:
-        key = "%s:%s" % (bucket, request.client.host if request.client else "unknown")
+        key = "%s:%s" % (bucket, client_ip(request))
         now = time.time()
         if len(login_hits) > 4096:
             for stale in [k for k, stamps in login_hits.items()

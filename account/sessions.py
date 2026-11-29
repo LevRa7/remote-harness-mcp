@@ -59,7 +59,13 @@ def login_binding(request: Request, base_url: str) -> str:
 
 
 def clear_login_cookie(response: Response, base_url: str) -> None:
-    response.delete_cookie(login_cookie_name(base_url), path="/")
+    response.delete_cookie(
+        login_cookie_name(base_url),
+        path="/",
+        secure=base_url.startswith("https://"),
+        httponly=True,
+        samesite="lax",
+    )
 
 
 def session_id(request: Request, secret: str, base_url: str) -> str:
@@ -80,4 +86,10 @@ def set_cookie(response: Response, sid: str, secret: str, base_url: str, max_age
 
 
 def clear_cookie(response: Response, base_url: str) -> None:
-    response.delete_cookie(cookie_name(base_url), path="/")
+    response.delete_cookie(
+        cookie_name(base_url),
+        path="/",
+        secure=base_url.startswith("https://"),
+        httponly=True,
+        samesite="lax",
+    )

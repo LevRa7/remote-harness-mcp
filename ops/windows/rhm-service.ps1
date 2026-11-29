@@ -33,8 +33,14 @@ if (Test-Path -LiteralPath $ServiceEnv) {
         if ($trimmed -match '^MESH_CONFIG_DIR=(.+)$') { $ConfigDir = $Matches[1].Trim() }
     }
 }
-if (-not $Python -or -not (Test-Path -LiteralPath $Python)) {
-    $Python = "python.exe"
+if (-not $Python -or -not [System.IO.Path]::IsPathRooted($Python) -or -not (Test-Path -LiteralPath $Python -PathType Leaf)) {
+    if (-not (Test-Path -LiteralPath $ConfigDir)) {
+        New-Item -ItemType Directory -Path $ConfigDir -Force | Out-Null
+    }
+    $errMsg = "FATAL: MESH_PYTHON in $ServiceEnv is missing, not an absolute path, or does not exist: '$Python'. Refusing unsafe PATH fallback."
+    $errMsg | Out-File -FilePath (Join-Path $ConfigDir "agent.log") -Append -Encoding utf8
+    Write-Error $errMsg
+    exit 1
 }
 
 # Which command this task hosts. The gateway variant runs core.agent (tunnel), the

@@ -357,13 +357,23 @@ internal static class Launcher
                 using (FileStream target = File.Create(temporary)) { source.CopyTo(target); }
             }
 
+            string fullRoot = Path.GetFullPath(root);
+            string fullRootWithSep = fullRoot.EndsWith(
+                Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal)
+                ? fullRoot
+                : fullRoot + Path.DirectorySeparatorChar;
             using (ZipArchive archive = ZipFile.OpenRead(temporary))
             {
                 foreach (ZipArchiveEntry entry in archive.Entries)
                 {
                     if (string.IsNullOrEmpty(entry.Name)) { continue; }   // directory entry
                     string relative = entry.FullName.Replace('/', Path.DirectorySeparatorChar);
-                    string destination = Path.Combine(root, relative);
+                    string destination = Path.GetFullPath(Path.Combine(fullRoot, relative));
+                    if (!destination.StartsWith(fullRootWithSep, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidDataException(
+                            "Zip entry escapes target directory: " + entry.FullName);
+                    }
                     string directory = Path.GetDirectoryName(destination);
                     if (!string.IsNullOrEmpty(directory)) { Directory.CreateDirectory(directory); }
                     entry.ExtractToFile(destination, true);

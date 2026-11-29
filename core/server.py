@@ -1,26 +1,20 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-core/server.py - Remote Harness MCP Standalone MCP Server (superset module).
+core/server.py - Remote Harness MCP Standalone MCP Server.
 
-This module serves two purposes:
+A fully self-contained, stdlib-only MCP (Model Context Protocol) HTTP server
+for the local "standalone" mode, launched by ``install.sh`` as::
 
-1. Typed coordinator vitals helper used by the cloud/tunnel deployment:
-   ``get_coordinator_vitals() -> NodeVitals`` (imported by ``rhm_mcp_server.py``
-   and by the typed integration / resilience tests).
+    python3 -m core.server --host 127.0.0.1 --port=8096
 
-2. A fully self-contained, stdlib-only MCP (Model Context Protocol) HTTP server
-   for the local "standalone" mode, launched by ``install.sh`` as::
-
-       python3 -m core.server --host 127.0.0.1 --port=8096
-
-   Endpoints:
-       GET  /                     -> health JSON
-       GET  /health               -> health JSON
-       GET  /sse, /mcp            -> text/event-stream (MCP SSE transport)
-       POST /messages, /sse, /mcp -> JSON-RPC 2.0
-       OPTIONS                    -> CORS preflight
-       other paths                -> 404
+Endpoints:
+    GET  /                     -> health JSON
+    GET  /health               -> health JSON
+    GET  /sse, /mcp            -> text/event-stream (MCP SSE transport)
+    POST /messages, /sse, /mcp -> JSON-RPC 2.0
+    OPTIONS                    -> CORS preflight
+    other paths                -> 404
 
 SECURITY
 --------
@@ -33,10 +27,8 @@ requires a firewall - a generated token is a credential, not a substitute for
 network isolation.
 
 The module depends only on the Python standard library plus the pre-existing
-local helpers ``core.schemas`` (pydantic) and ``core.vitals``. Both are treated
-as optional so the server still starts under a bare interpreter (e.g.
-``/usr/bin/python3`` without pydantic): ``get_coordinator_vitals()`` then
-returns a light-weight stand-in object exposing the very same attributes.
+local helper ``core.vitals`` (treated as optional so the server still starts
+under a bare interpreter).
 """
 
 from __future__ import annotations
@@ -66,21 +58,6 @@ from urllib.parse import parse_qs, quote, unquote_plus, urlencode, urlparse, url
 
 logger = logging.getLogger("remote-harness-mcp.standalone")
 
-# ---------------------------------------------------------------------------
-# Optional local dependencies.
-#
-# The MCP server must keep working when pydantic (and therefore
-# ``core.schemas``) is not installed, which is the case for the bare system
-# interpreter that systemd uses on a fresh standalone install. Importing them
-# lazily/guarded keeps ``python3 -m core.server`` functional while preserving
-# the exact ``NodeVitals`` return type whenever pydantic *is* available.
-# ---------------------------------------------------------------------------
-try:  # pragma: no cover - exercised implicitly by the environment
-    from core.schemas import NodeVitals  # type: ignore
-except Exception as _schemas_import_error:  # pragma: no cover
-    NodeVitals = None  # type: ignore
-    logger.debug("core.schemas unavailable (%s); using fallback vitals object", _schemas_import_error)
-
 try:  # pragma: no cover - exercised implicitly by the environment
     from core.vitals import get_host_vitals as _core_get_host_vitals  # type: ignore
 except Exception as _vitals_import_error:  # pragma: no cover
@@ -100,28 +77,6 @@ try:  # pragma: no cover - the module ships with this checkout
 except Exception as _web_share_import_error:  # pragma: no cover
     _web_share = None  # type: ignore
     logger.debug("core.web_share unavailable (%s); public shares are disabled", _web_share_import_error)
-
-
-class _FallbackVitals(object):
-    """Minimal stand-in for :class:`core.schemas.NodeVitals` without pydantic."""
-
-    def __init__(self, **fields: Any) -> None:
-        self.__dict__.update(fields)
-
-    def model_dump(self) -> Dict[str, Any]:
-        return dict(self.__dict__)
-
-    def model_dump_json(self, indent: Optional[int] = None) -> str:
-        return json.dumps(self.__dict__, ensure_ascii=False, default=str, indent=indent)
-
-    def dict(self) -> Dict[str, Any]:
-        return dict(self.__dict__)
-
-    def json(self, indent: Optional[int] = None) -> str:
-        return self.model_dump_json(indent=indent)
-
-    def __repr__(self) -> str:
-        return "NodeVitals(%r)" % (self.__dict__,)
 
 
 def _fallback_host_vitals() -> Dict[str, Any]:
@@ -170,142 +125,10 @@ def _fallback_host_vitals() -> Dict[str, Any]:
     }
 
 
-def get_coordinator_vitals() -> "NodeVitals":
-    """Collect this coordinator's typed vitals.
-
-    Behaviour is unchanged from the tunnel deployment: it returns a
-    ``core.schemas.NodeVitals`` instance whenever pydantic is importable. When
-    pydantic is unavailable (bare system interpreter) an attribute-compatible
-    fallback object is returned instead so the standalone server keeps running.
-    """
-    hostname = socket.gethostname()
-    ip = "127.0.0.1"
-    try:
-        load = os.getloadavg()[0]
-    except Exception:
-        load = 0.0
-
-    # ``/proc/meminfo`` and ``/proc/uptime`` are Linux-only. Ask the shared
-    # cross-platform collector first (core.vitals knows the Windows and macOS
-    # paths), and keep the inline /proc parsing as the last resort.
-    native: Optional[Dict[str, Any]] = None
-    if _core_get_host_vitals is not None:
-        try:
-            candidate = _core_get_host_vitals()
-            if isinstance(candidate, dict):
-                native = candidate
-        except Exception:
-            native = None
-
-    total_mb = 1
-    used_mb = 0
-    if native:
-        ram = native.get("ram") or {}
-        try:
-            total_mb = int(ram.get("total_mb") or 0) or 1
-            used_mb = max(0, int(ram.get("used_mb") or 0))
-        except (TypeError, ValueError):
-            total_mb, used_mb = 1, 0
-    else:
-        try:
-            with open("/proc/meminfo", "r") as f:
-                lines = f.readlines()
-            mem = {}
-            for line in lines:
-                parts = line.split(":")
-                if len(parts) == 2:
-                    k = parts[0].strip()
-                    v = parts[1].strip().split()[0]
-                    if k in ["MemTotal", "MemAvailable"]:
-                        mem[k] = int(v) // 1024
-            if "MemTotal" in mem and "MemAvailable" in mem:
-                total_mb = mem["MemTotal"]
-                avail_mb = mem["MemAvailable"]
-                used_mb = max(0, total_mb - avail_mb)
-        except Exception:
-            pass
-
-    usage_pct = round((used_mb / total_mb) * 100.0, 2) if total_mb > 0 else 0.0
-    usage_pct = min(100.0, max(0.0, usage_pct))
-
-    total_disk_gb = 1.0
-    free_disk_gb = 0.0
-    if native:
-        disk = native.get("disk") or {}
-        try:
-            total_disk_gb = float(disk.get("total_gb") or 0.0) or 1.0
-            free_disk_gb = max(0.0, float(disk.get("free_gb") or 0.0))
-        except (TypeError, ValueError):
-            total_disk_gb, free_disk_gb = 1.0, 0.0
-    else:
-        try:
-            d = shutil.disk_usage("C:\\" if platform.system() == "Windows" else "/")
-            total_disk_gb = round(d.total / (1024 ** 3), 2)
-            free_disk_gb = round(d.free / (1024 ** 3), 2)
-        except Exception:
-            pass
-
-    uptime_str = "unknown"
-    uptime_seconds = mcp_tools.host_uptime_seconds()
-    if uptime_seconds is not None:
-        hours = int(uptime_seconds // 3600)
-        mins = int((uptime_seconds % 3600) // 60)
-        uptime_str = f"{hours}h {mins}m"
-
-    fields = dict(
-        hostname=hostname,
-        ip=ip,
-        is_online=True,
-        cpu_load_1m=round(load, 2),
-        ram_used_mb=used_mb,
-        ram_total_mb=total_mb,
-        ram_usage_pct=usage_pct,
-        disk_free_gb=free_disk_gb,
-        disk_total_gb=total_disk_gb,
-        uptime=uptime_str,
-        timestamp=datetime.now(timezone.utc),
-    )
-    if NodeVitals is not None:
-        return NodeVitals(**fields)
-    return _FallbackVitals(**fields)  # type: ignore[return-value]
-
-
-# ---------------------------------------------------------------------------
-# Output helpers (mirror core/agent.py sanitize_output/truncate_output without
-# importing it, because core.agent imports websockets at module import time).
-# ---------------------------------------------------------------------------
-
 # Chunk size for one response. Larger than before (12000) so ordinary command
 # output arrives whole; anything bigger is paginated via next_cursor rather than
 # silently truncated, and very large output is spooled to a file on the node.
 MAX_OUTPUT_CHARS = 50000
-
-ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
-
-
-def sanitize_output(text: str) -> str:
-    """Strip ANSI escape codes and non-printable control characters."""
-    if not text:
-        return ""
-    text = ANSI_ESCAPE_RE.sub("", text)
-    return "".join(
-        ch for ch in text if ch in ("\n", "\r", "\t") or (ord(ch) >= 32 and ord(ch) != 127)
-    )
-
-
-def truncate_output(text: str, max_chars: int = MAX_OUTPUT_CHARS) -> str:
-    """Keep head+tail and insert an explicit ``... Output truncated ...`` notice."""
-    if len(text) <= max_chars:
-        return text
-    head_size = int(max_chars * 0.7)   # 8400 chars
-    tail_size = int(max_chars * 0.25)  # 3000 chars
-    omitted = len(text) - (head_size + tail_size)
-    omitted_lines = text[head_size:-tail_size].count("\n")
-    notice = (
-        f"\n\n... [Output truncated: {omitted} characters / ~{omitted_lines} lines hidden "
-        f"to prevent context overflow. Use head, tail, grep, or write to file for full data] ...\n\n"
-    )
-    return text[:head_size] + notice + text[-tail_size:]
 
 
 def _workspace_dir() -> str:
@@ -1802,6 +1625,7 @@ class StandaloneMCPHandler(BaseHTTPRequestHandler):
         if "content-length" not in headers:
             self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", "sandbox; default-src 'none'")
         self.send_header("Referrer-Policy", "no-referrer")
         self.end_headers()
         if body:
