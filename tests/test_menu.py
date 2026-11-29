@@ -630,3 +630,15 @@ def test_stop_subcommand_invokes_stop_service(monkeypatch, capsys):
     assert menu.main(["stop", "--json"]) == 2
     payload = json.loads(capsys.readouterr().out.strip())
     assert payload == {"ok": False, "message": "denied"}
+
+
+def test_restart_windows_service_fails_when_old_pid_cannot_be_stopped(monkeypatch):
+    monkeypatch.setattr(menu, "_service_installed", lambda _d: False)
+    monkeypatch.setattr(
+        menu,
+        "_stop_windows_node_processes",
+        lambda _mode, _creation: (False, [20188], "could not stop PID(s) 20188: Access is denied"),
+    )
+    ok, msg = menu._restart_windows_service("standalone", 8096, "C:/cfg")
+    assert ok is False
+    assert "20188" in msg
