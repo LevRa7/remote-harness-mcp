@@ -3147,6 +3147,14 @@ async def messages_endpoint(request: Request):
                     "Revoked share '{name}' ({slug}). Server stopped={stopped}, files removed={removed}."
                 ).format(name=res.get("name", ""), slug=res.get("slug", ""),
                          stopped=res.get("server_stopped"), removed=res.get("files_removed"))
+        elif name == "share_gdrive":
+            res = await call_remote_tool(user, name, args)
+            err = remote_tool_error(res)
+            if err:
+                is_error = True
+                content_text = f"[Error] {err}"
+            else:
+                content_text = json.dumps(res, ensure_ascii=False)
         elif name in DEVICE_TOOLS:
             res = await call_remote_tool(user, name, args)
             err = remote_tool_error(res)
@@ -4041,6 +4049,7 @@ TOOL_ANNOTATIONS = {
     "device_messages": _ANNOT_UNCONFIRMED_WRITE,
     # publishing something on the internet: no dialog either, but the client is told
     # the tool reaches outside the host
+    "share_gdrive": _ANNOT_PUBLISH,
     "share_file": _ANNOT_PUBLISH,
     "serve_dir": _ANNOT_PUBLISH,
     # Revoking a share stops a local server and removes a copy the operator can
@@ -4074,6 +4083,32 @@ def annotate_tools(tools):
 # with the node's core/mcp_tools.TOOLS; tests/test_gateway_share_route.py
 # compares the two surfaces to catch drift.
 SHARE_TOOL_SPECS = [
+    {
+        "name": "share_gdrive",
+        "description": (
+            "Upload one local file, a list of files (paths), or a directory to the user's Google Drive "
+            "(_remote_harness_transfer) via OAuth 2.0 Device Flow (drive.file scope) and return file_id(s). "
+            "Supports action='upload'|'delete'|'cleanup'|'logout', keep, pack_zip, chunks, glob_pattern."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "paths": {"type": "array", "items": {"type": "string"}},
+                "folder_name": {"type": "string"},
+                "action": {"type": "string", "enum": ["upload", "delete", "cleanup", "logout"]},
+                "file_id": {"type": "string"},
+                "file_ids": {"type": "array", "items": {"type": "string"}},
+                "keep": {"type": "boolean"},
+                "pack_zip": {"type": "boolean"},
+                "chunks": {"type": "integer"},
+                "glob_pattern": {"type": "string"},
+                "archive_name": {"type": "string"},
+                "max_age_hours": {"type": "number"},
+            },
+            "required": [],
+        },
+    },
     {
         "name": "share_file",
         "description": (

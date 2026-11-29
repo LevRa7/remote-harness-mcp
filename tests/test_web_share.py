@@ -40,7 +40,7 @@ def mesh_public_base(monkeypatch):
     return base
 
 #: The four tools the gateway advertises; they must be the last four in TOOLS.
-SHARE_TOOLS = ("share_file", "serve_dir", "share_list", "unshare")
+SHARE_TOOLS = ("share_gdrive", "share_file", "serve_dir", "share_list", "unshare")
 
 #: The device branch - the node's own phone or laptop - landed in the same slot as
 #: self-update: between the legacy surface and the shares, so neither of the two
@@ -164,9 +164,9 @@ def test_the_share_tools_are_the_last_four_and_do_not_disturb_the_rest():
     assert names[settings_at:device_at] == list(SETTINGS_TOOLS)
     assert names[device_at:shares_at] == list(DEVICE_TOOLS)
     assert tuple(names[shares_at:]) == SHARE_TOOLS
-    assert len(names) == 33, (
+    assert len(names) == 34, (
         "the node must advertise 16 legacy tools, screen_capture, read_media, win_places, "
-        "batch_read, batch_edit, run_script, fs_index, node_control, schedule, 4 device tools and 4 share tools")
+        "batch_read, batch_edit, run_script, fs_index, node_control, schedule, 4 device tools and 5 share tools")
 
 
 def test_every_share_tool_has_a_handler_and_a_schema():

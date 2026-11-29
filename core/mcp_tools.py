@@ -4915,6 +4915,35 @@ TOOLS: List[Dict[str, Any]] = [
         }, ["action"]),
     },
     {
+        "name": "share_gdrive",
+        "title": "Share File(s) via Google Drive",
+        "description": (
+            "Upload one local file, a list of files (paths), or a directory to the user's Google Drive "
+            "(_remote_harness_transfer) via OAuth 2.0 Device Flow (drive.file scope) and return file_id(s). "
+            "Use paths/directory + chunks=N to pack large file sets into N zip batches for parallel subagents. "
+            "Unless keep=true, uploads are ephemeral: call action='delete' with file_id/file_ids right after "
+            "downloading into your sandbox. If status='auth_required', show verification_url and user_code, "
+            "wait for approval, then retry."
+        ),
+        "inputSchema": _schema(
+            {
+                "path": {"type": "string"},
+                "paths": {"type": "array", "items": {"type": "string"}},
+                "folder_name": {"type": "string"},
+                "action": {"type": "string", "enum": ["upload", "delete", "cleanup", "logout"]},
+                "file_id": {"type": "string"},
+                "file_ids": {"type": "array", "items": {"type": "string"}},
+                "keep": {"type": "boolean"},
+                "pack_zip": {"type": "boolean"},
+                "chunks": {"type": "integer"},
+                "glob_pattern": {"type": "string"},
+                "archive_name": {"type": "string"},
+                "max_age_hours": {"type": "number"},
+            },
+            [],
+        ),
+    },
+    {
         "name": "share_file",
         "title": "Share File (public URL)",
         "description": "Publish one local file to a public HTTPS URL.",
@@ -4950,35 +4979,6 @@ TOOLS: List[Dict[str, Any]] = [
         "title": "Unshare (revoke URL)",
         "description": "Stop public share and revoke URL.",
         "inputSchema": _schema({"name": {"type": "string"}}, ["name"]),
-    },
-    {
-        "name": "share_gdrive",
-        "title": "Share File(s) via Google Drive",
-        "description": (
-            "Upload one local file, a list of files (paths), or a directory to the user's Google Drive "
-            "(_remote_harness_transfer) via OAuth 2.0 Device Flow (drive.file scope) and return file_id(s). "
-            "Use paths/directory + chunks=N to pack large file sets into N zip batches for parallel subagents. "
-            "Unless keep=true, uploads are ephemeral: call action='delete' with file_id/file_ids right after "
-            "downloading into your sandbox. If status='auth_required', show verification_url and user_code, "
-            "wait for approval, then retry."
-        ),
-        "inputSchema": _schema(
-            {
-                "path": {"type": "string"},
-                "paths": {"type": "array", "items": {"type": "string"}},
-                "folder_name": {"type": "string"},
-                "action": {"type": "string", "enum": ["upload", "delete", "cleanup", "logout"]},
-                "file_id": {"type": "string"},
-                "file_ids": {"type": "array", "items": {"type": "string"}},
-                "keep": {"type": "boolean"},
-                "pack_zip": {"type": "boolean"},
-                "chunks": {"type": "integer"},
-                "glob_pattern": {"type": "string"},
-                "archive_name": {"type": "string"},
-                "max_age_hours": {"type": "number"},
-            },
-            [],
-        ),
     },
 ]
 
