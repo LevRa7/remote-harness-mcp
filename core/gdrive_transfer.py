@@ -1,0 +1,666 @@
+"""Autonomous Google Drive file transfer for remote-harness-mcp.
+
+Uses Google OAuth 2.0 Device Flow (TVs and Limited Input devices) with the
+non-sensitive ``https://www.googleapis.com/auth/drive.file`` scope:
+- Zero dependency on any developer VPS or relay server.
+- Works on Windows, Linux, macOS, headless servers, and Android/Termux.
+- Stores tokens strictly in ``core.paths.config_dir()``
+  (e.g. ``C:\\Users\\<user>\\.config\\remote-harness-mcp\\gdrive_token.json`` on
+  Windows, ``~/.config/remote-harness-mcp/gdrive_token.json`` on POSIX) — never
+  inside the project repository.
+- Pure Python standard library (no pip dependencies required).
+"""
+
+from __future__ import annotations
+
+import json
+import mimetypes
+import os
+import stat
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
+
+try:
+    from core import paths as _paths  # type: ignore
+except Exception:
+    _paths = None  # type: ignore
+
+# ---------------------------------------------------------------------------
+# OAuth 2.0 & Drive API constants
+# ---------------------------------------------------------------------------
+DEVICE_CODE_URL = "https://oauth2.googleapis.com/device/code"
+TOKEN_URL = "https://oauth2.googleapis.com/token"
+REVOKE_URL = "https://oauth2.googleapis.com/revoke"
+DRIVE_FILES_URL = "https://www.googleapis.com/drive/v3/files"
+DRIVE_UPLOAD_URL = "https://www.googleapis.com/upload/drive/v3/files"
+
+# Non-sensitive scope: grants access ONLY to files/folders created by this app.
+DRIVE_FILE_SCOPE = "https://www.googleapis.com/auth/drive.file"
+
+TRANSFER_FOLDER_NAME = "_remote_harness_transfer"
+MULTIPART_THRESHOLD_BYTES = 5 * 1024 * 1024  # 5 MiB
+RESUMABLE_CHUNK_BYTES = 4 * 1024 * 1024  # 4 MiB (must be a multiple of 256 KiB)
+
+# Public OAuth 2.0 client for "TVs and Limited Input devices" (non-sensitive
+# drive.file scope only). Per Google's Device Flow docs, installed/device
+# clients are public clients and do not grant access to any developer account.
+# Users can override these via RHM_GDRIVE_CLIENT_ID / RHM_GDRIVE_CLIENT_SECRET
+# or by placing their own gdrive_client.json in the node's config directory.
+DEFAULT_CLIENT_ID = (
+    "800657314988-up72ncpd1gq2gf1mf5pt5fm337sbuh5b.apps.googleusercontent.com"
+)
+DEFAULT_CLIENT_SECRET = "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"
+
+
+class GDriveError(RuntimeError):
+    """Base error for Google Drive transfer operations."""
+
+
+class GDriveConfigError(GDriveError):
+    """Raised when no OAuth client_id/client_secret is configured."""
+
+
+# ---------------------------------------------------------------------------
+# Cross-platform user storage (strictly outside the git repo)
+# ---------------------------------------------------------------------------
+def get_user_data_dir() -> Path:
+    """Return the per-user config directory for remote-harness-mcp.
+
+    Resolution order:
+    1. ``$RHM_DATA_DIR`` (explicit override, mainly for tests)
+    2. ``core.paths.config_dir()`` (respects ``$MESH_CONFIG_DIR``; defaults to
+       ``~/.config/remote-harness-mcp`` across Windows, Linux, macOS, Termux)
+    3. ``~/.remote-harness-mcp`` fallback when imported standalone outside ``core``
+    """
+    env_override = os.environ.get("RHM_DATA_DIR", "").strip()
+    if env_override:
+        base = Path(env_override).expanduser()
+    elif _paths is not None:
+        base = Path(_paths.config_dir())
+    else:
+        base = Path.home() / ".remote-harness-mcp"
+
+    base.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        try:
+            os.chmod(base, 0o700)
+        except OSError:
+            pass
+    return base
+
+
+def get_token_path() -> Path:
+    return get_user_data_dir() / "gdrive_token.json"
+
+
+def get_client_override_path() -> Path:
+    return get_user_data_dir() / "gdrive_client.json"
+
+
+def _is_inside_protected_config(target: Path) -> bool:
+    """Refuse uploading files from the node's own config/token directory."""
+    resolved = target.resolve()
+    protected_dirs = [get_user_data_dir().resolve()]
+    if _paths is not None:
+        try:
+            protected_dirs.append(Path(_paths.config_dir()).resolve())
+        except Exception:
+            pass
+    for pdir in protected_dirs:
+        try:
+            resolved.relative_to(pdir)
+            return True
+        except ValueError:
+            continue
+    return False
+
+
+def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
+    """Atomically write JSON with restrictive permissions (0600 on POSIX)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+    raw = json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8")
+
+    if os.name == "posix":
+        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(raw)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+    else:
+        try:
+            tmp_path.write_bytes(raw)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+    os.replace(tmp_path, path)
+    if os.name == "posix":
+        try:
+            os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+        except OSError:
+            pass
+
+
+def load_client_credentials() -> Tuple[str, str]:
+    """Resolve OAuth client credentials in priority order:
+
+    1. Environment variables: ``RHM_GDRIVE_CLIENT_ID`` / ``RHM_GDRIVE_CLIENT_SECRET``
+    2. User override file: ``<config_dir>/gdrive_client.json`` (also checks
+       ``~/.remote-harness-mcp/gdrive_client.json`` as a legacy convenience path)
+    3. Built-in public ``DEFAULT_CLIENT_ID`` / ``DEFAULT_CLIENT_SECRET``
+    """
+    env_id = os.environ.get("RHM_GDRIVE_CLIENT_ID", "").strip()
+    env_secret = os.environ.get("RHM_GDRIVE_CLIENT_SECRET", "").strip()
+    if env_id and env_secret:
+        return env_id, env_secret
+
+    candidate_paths = [get_client_override_path()]
+    legacy_path = Path.home() / ".remote-harness-mcp" / "gdrive_client.json"
+    if legacy_path != candidate_paths[0]:
+        candidate_paths.append(legacy_path)
+
+    for override_path in candidate_paths:
+        if override_path.is_file():
+            try:
+                data = json.loads(override_path.read_text(encoding="utf-8"))
+                section = data.get("installed") or data.get("web") or data
+                cid = str(section.get("client_id", "")).strip()
+                csec = str(section.get("client_secret", "")).strip()
+                if cid and csec:
+                    return cid, csec
+            except (OSError, json.JSONDecodeError, AttributeError) as exc:
+                raise GDriveConfigError(f"Invalid {override_path}: {exc}") from exc
+
+    if DEFAULT_CLIENT_ID and DEFAULT_CLIENT_SECRET:
+        return DEFAULT_CLIENT_ID, DEFAULT_CLIENT_SECRET
+
+    raise GDriveConfigError(
+        "Google Drive OAuth client is not configured. "
+        f"Place your TV/Limited-Input client JSON at '{get_client_override_path()}', "
+        "or set RHM_GDRIVE_CLIENT_ID and RHM_GDRIVE_CLIENT_SECRET."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Minimal HTTP helpers (stdlib only)
+# ---------------------------------------------------------------------------
+def _http_form_post(url: str, form: Dict[str, str], timeout: int = 30) -> Tuple[int, Dict[str, Any]]:
+    encoded = urllib.parse.urlencode(form).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=encoded,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8")
+            return resp.status, json.loads(body) if body else {}
+    except urllib.error.HTTPError as err:
+        raw = err.read().decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(raw) if raw else {}
+        except json.JSONDecodeError:
+            parsed = {"error": f"http_{err.code}", "error_description": raw}
+        return err.code, parsed
+
+
+def _http_json_request(
+    method: str,
+    url: str,
+    access_token: str,
+    body: Optional[bytes] = None,
+    content_type: Optional[str] = None,
+    extra_headers: Optional[Dict[str, str]] = None,
+    timeout: int = 60,
+) -> Tuple[int, Dict[str, str], Dict[str, Any]]:
+    headers: Dict[str, str] = {"Authorization": f"Bearer {access_token}"}
+    if content_type:
+        headers["Content-Type"] = content_type
+    if extra_headers:
+        headers.update(extra_headers)
+
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+            parsed = json.loads(raw) if raw.strip() else {}
+            return resp.status, resp_headers, parsed
+    except urllib.error.HTTPError as err:
+        raw = err.read().decode("utf-8", errors="replace")
+        resp_headers = {k.lower(): v for k, v in err.headers.items()}
+        try:
+            parsed = json.loads(raw) if raw.strip() else {}
+        except json.JSONDecodeError:
+            parsed = {"error": raw}
+        return err.code, resp_headers, parsed
+
+
+# ---------------------------------------------------------------------------
+# OAuth 2.0 Device Flow manager with background polling
+# ---------------------------------------------------------------------------
+@dataclass
+class PendingDeviceAuth:
+    device_code: str
+    user_code: str
+    verification_url: str
+    expires_at: float
+    interval: int
+    status: str = "pending"  # pending | authorized | denied | expired | error
+    error: Optional[str] = None
+
+
+class GDriveAuthManager:
+    """Manages local OAuth tokens and on-demand Device Flow login."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._pending: Optional[PendingDeviceAuth] = None
+
+    def _load_token(self) -> Optional[Dict[str, Any]]:
+        path = get_token_path()
+        if not path.is_file():
+            return None
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+
+    def _save_token(self, token_data: Dict[str, Any], existing_refresh: Optional[str] = None) -> Dict[str, Any]:
+        expires_in = int(token_data.get("expires_in", 3600))
+        record = {
+            "access_token": token_data["access_token"],
+            "refresh_token": token_data.get("refresh_token") or existing_refresh,
+            "scope": token_data.get("scope", DRIVE_FILE_SCOPE),
+            "token_type": token_data.get("token_type", "Bearer"),
+            "expires_at": time.time() + max(expires_in - 60, 60),
+            "updated_at": int(time.time()),
+        }
+        _atomic_write_json(get_token_path(), record)
+        return record
+
+    def _refresh_access_token(self, refresh_token: str) -> Optional[str]:
+        client_id, client_secret = load_client_credentials()
+        status, data = _http_form_post(
+            TOKEN_URL,
+            {
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "refresh_token": refresh_token,
+                "grant_type": "refresh_token",
+            },
+        )
+        if status == 200 and "access_token" in data:
+            saved = self._save_token(data, existing_refresh=refresh_token)
+            return str(saved["access_token"])
+
+        if data.get("error") == "invalid_grant":
+            get_token_path().unlink(missing_ok=True)
+            return None
+
+        raise GDriveError(f"Failed to refresh Google Drive token: {data}")
+
+    def get_access_token_or_auth_prompt(self) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+        """Return ``(access_token, None)`` if authorized, else ``(None, auth_required_payload)``."""
+        with self._lock:
+            token = self._load_token()
+            if token and token.get("access_token"):
+                if float(token.get("expires_at", 0)) > time.time():
+                    return str(token["access_token"]), None
+                refresh = token.get("refresh_token")
+                if refresh:
+                    refreshed = self._refresh_access_token(str(refresh))
+                    if refreshed:
+                        return refreshed, None
+
+            if self._pending and self._pending.status == "pending" and self._pending.expires_at > time.time():
+                remaining = int(self._pending.expires_at - time.time())
+                return None, self._format_auth_prompt(self._pending, remaining)
+
+            pending = self._start_device_flow()
+            self._pending = pending
+            remaining = int(pending.expires_at - time.time())
+            return None, self._format_auth_prompt(pending, remaining)
+
+    def _format_auth_prompt(self, pending: PendingDeviceAuth, expires_in: int) -> Dict[str, Any]:
+        return {
+            "status": "auth_required",
+            "verification_url": pending.verification_url,
+            "user_code": pending.user_code,
+            "expires_in": max(expires_in, 0),
+            "token_storage_path": str(get_token_path()),
+            "message": (
+                "Google Drive authorization is required. "
+                f"Open {pending.verification_url} on any device, enter code {pending.user_code}, "
+                "approve drive.file access, then retry share_gdrive."
+            ),
+        }
+
+    def _start_device_flow(self) -> PendingDeviceAuth:
+        client_id, client_secret = load_client_credentials()
+        status, data = _http_form_post(
+            DEVICE_CODE_URL,
+            {
+                "client_id": client_id,
+                "scope": DRIVE_FILE_SCOPE,
+            },
+        )
+        if status != 200 or "device_code" not in data:
+            raise GDriveError(f"Failed to start Google Device Flow: {data}")
+
+        pending = PendingDeviceAuth(
+            device_code=str(data["device_code"]),
+            user_code=str(data["user_code"]),
+            verification_url=str(data.get("verification_url") or data.get("verification_uri")),
+            expires_at=time.time() + int(data.get("expires_in", 1800)),
+            interval=max(int(data.get("interval", 5)), 5),
+        )
+
+        worker = threading.Thread(
+            target=self._poll_device_token,
+            args=(pending, client_id, client_secret),
+            daemon=True,
+            name="rhm-gdrive-oauth-poll",
+        )
+        worker.start()
+        return pending
+
+    def _poll_device_token(self, pending: PendingDeviceAuth, client_id: str, client_secret: str) -> None:
+        interval = pending.interval
+        while time.time() < pending.expires_at:
+            time.sleep(interval)
+            try:
+                status, data = _http_form_post(
+                    TOKEN_URL,
+                    {
+                        "client_id": client_id,
+                        "client_secret": client_secret,
+                        "device_code": pending.device_code,
+                        "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                    },
+                )
+            except Exception as exc:
+                pending.error = str(exc)
+                continue
+
+            if status == 200 and "access_token" in data:
+                with self._lock:
+                    self._save_token(data)
+                    pending.status = "authorized"
+                return
+
+            err = data.get("error")
+            if err == "authorization_pending":
+                continue
+            if err == "slow_down":
+                interval += 5
+                continue
+            if err == "access_denied":
+                pending.status = "denied"
+                pending.error = "User denied access."
+                return
+            if err == "expired_token":
+                pending.status = "expired"
+                pending.error = "Device code expired."
+                return
+
+            pending.status = "error"
+            pending.error = f"Unexpected OAuth response: {data}"
+            return
+
+        pending.status = "expired"
+
+    def logout(self) -> Dict[str, Any]:
+        """Revoke refresh/access token with Google and remove local token file."""
+        token = self._load_token()
+        revoked = False
+        if token:
+            tok = token.get("refresh_token") or token.get("access_token")
+            if tok:
+                try:
+                    status, _ = _http_form_post(REVOKE_URL, {"token": str(tok)})
+                    revoked = status == 200
+                except Exception:
+                    revoked = False
+        get_token_path().unlink(missing_ok=True)
+        with self._lock:
+            self._pending = None
+        return {"status": "ok", "revoked_remotely": revoked, "token_deleted": True}
+
+
+_AUTH_MANAGER = GDriveAuthManager()
+
+
+# ---------------------------------------------------------------------------
+# Google Drive API v3 operations (drive.file scope)
+# ---------------------------------------------------------------------------
+def _get_or_create_transfer_folder(access_token: str, folder_name: str = TRANSFER_FOLDER_NAME) -> str:
+    safe_name = folder_name.replace("'", "\\'")
+    query = (
+        f"name = '{safe_name}' and mimeType = 'application/vnd.google-apps.folder' "
+        "and trashed = false"
+    )
+    params = urllib.parse.urlencode({"q": query, "fields": "files(id,name)", "pageSize": "1"})
+    status, _, data = _http_json_request("GET", f"{DRIVE_FILES_URL}?{params}", access_token)
+    if status == 200:
+        files = data.get("files") or []
+        if files:
+            return str(files[0]["id"])
+
+    metadata = json.dumps(
+        {
+            "name": folder_name,
+            "mimeType": "application/vnd.google-apps.folder",
+        }
+    ).encode("utf-8")
+    status, _, created = _http_json_request(
+        "POST",
+        f"{DRIVE_FILES_URL}?fields=id",
+        access_token,
+        body=metadata,
+        content_type="application/json; charset=UTF-8",
+    )
+    if status not in (200, 201) or "id" not in created:
+        raise GDriveError(f"Failed to create folder '{folder_name}': {created}")
+    return str(created["id"])
+
+
+def _upload_multipart(
+    access_token: str,
+    file_path: Path,
+    mime_type: str,
+    folder_id: str,
+) -> Dict[str, Any]:
+    boundary = f"rhm_{uuid.uuid4().hex}"
+    metadata = json.dumps({"name": file_path.name, "parents": [folder_id]}).encode("utf-8")
+    file_bytes = file_path.read_bytes()
+
+    body = (
+        f"--{boundary}\r\n"
+        "Content-Type: application/json; charset=UTF-8\r\n\r\n"
+    ).encode("utf-8") + metadata + (
+        f"\r\n--{boundary}\r\n"
+        f"Content-Type: {mime_type}\r\n\r\n"
+    ).encode("utf-8") + file_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+
+    url = f"{DRIVE_UPLOAD_URL}?uploadType=multipart&fields=id,name,size,mimeType,webViewLink"
+    status, _, data = _http_json_request(
+        "POST",
+        url,
+        access_token,
+        body=body,
+        content_type=f"multipart/related; boundary={boundary}",
+        timeout=120,
+    )
+    if status not in (200, 201) or "id" not in data:
+        raise GDriveError(f"Multipart upload failed ({status}): {data}")
+    return data
+
+
+def _upload_resumable(
+    access_token: str,
+    file_path: Path,
+    mime_type: str,
+    folder_id: str,
+) -> Dict[str, Any]:
+    total_size = file_path.stat().st_size
+    metadata = json.dumps({"name": file_path.name, "parents": [folder_id]}).encode("utf-8")
+    init_url = f"{DRIVE_UPLOAD_URL}?uploadType=resumable&fields=id,name,size,mimeType,webViewLink"
+
+    status, headers, data = _http_json_request(
+        "POST",
+        init_url,
+        access_token,
+        body=metadata,
+        content_type="application/json; charset=UTF-8",
+        extra_headers={
+            "X-Upload-Content-Type": mime_type,
+            "X-Upload-Content-Length": str(total_size),
+        },
+        timeout=60,
+    )
+    if status not in (200, 201) or "location" not in headers:
+        raise GDriveError(f"Failed to initiate resumable upload ({status}): {data}")
+
+    upload_uri = headers["location"]
+    offset = 0
+    with file_path.open("rb") as handle:
+        while offset < total_size:
+            chunk = handle.read(RESUMABLE_CHUNK_BYTES)
+            if not chunk:
+                break
+            end = offset + len(chunk) - 1
+            req = urllib.request.Request(
+                upload_uri,
+                data=chunk,
+                headers={
+                    "Content-Length": str(len(chunk)),
+                    "Content-Type": mime_type,
+                    "Content-Range": f"bytes {offset}-{end}/{total_size}",
+                },
+                method="PUT",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=180) as resp:
+                    raw = resp.read().decode("utf-8", errors="replace")
+                    if resp.status in (200, 201):
+                        return json.loads(raw)
+                    raise GDriveError(f"Unexpected upload status {resp.status}: {raw}")
+            except urllib.error.HTTPError as err:
+                if err.code == 308:
+                    offset += len(chunk)
+                    continue
+                raw = err.read().decode("utf-8", errors="replace")
+                raise GDriveError(f"Resumable upload chunk failed ({err.code}): {raw}") from err
+
+    raise GDriveError("Resumable upload ended without final Drive metadata response.")
+
+
+# ---------------------------------------------------------------------------
+# Public MCP tool entrypoints
+# ---------------------------------------------------------------------------
+def share_gdrive(
+    file_path: Optional[str] = None,
+    folder_name: str = TRANSFER_FOLDER_NAME,
+    action: str = "upload",
+    max_age_hours: float = 24.0,
+) -> Dict[str, Any]:
+    """Upload a local file to Google Drive, clean up old transfers, or logout.
+
+    Actions:
+    - ``upload`` (default): upload ``file_path`` to ``folder_name`` in the user's
+      Google Drive and return ``file_id`` + ``web_view_link``. If not authorized
+      yet, starts OAuth 2.0 Device Flow and returns ``status="auth_required"``
+      with ``verification_url`` and ``user_code``.
+    - ``cleanup``: delete files older than ``max_age_hours`` created by this app
+      in ``folder_name``.
+    - ``logout``: revoke and delete the local Google Drive OAuth token.
+    """
+    act = (action or "upload").strip().lower()
+    if act == "logout":
+        return gdrive_logout()
+    if act == "cleanup":
+        return cleanup_gdrive_transfers(max_age_hours=max_age_hours, folder_name=folder_name)
+    if act != "upload":
+        return {"error": f"Unknown action '{action}'. Use 'upload', 'cleanup', or 'logout'."}
+
+    if not file_path or not str(file_path).strip():
+        return {"error": "path is required for action='upload'"}
+
+    target = Path(str(file_path)).expanduser().resolve()
+    if not target.exists():
+        return {"error": f"File not found: {target}"}
+    if not target.is_file():
+        return {"error": f"Path is not a regular file: {target}"}
+    if _is_inside_protected_config(target):
+        return {"error": "Refusing to upload files from the node configuration directory."}
+
+    try:
+        access_token, auth_prompt = _AUTH_MANAGER.get_access_token_or_auth_prompt()
+        if auth_prompt is not None:
+            return auth_prompt
+        assert access_token is not None
+
+        mime_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        folder_id = _get_or_create_transfer_folder(access_token, folder_name=folder_name)
+
+        size_bytes = target.stat().st_size
+        if size_bytes <= MULTIPART_THRESHOLD_BYTES:
+            uploaded = _upload_multipart(access_token, target, mime_type, folder_id)
+        else:
+            uploaded = _upload_resumable(access_token, target, mime_type, folder_id)
+    except GDriveError as exc:
+        return {"error": str(exc)}
+
+    return {
+        "status": "ok",
+        "file_id": uploaded["id"],
+        "name": uploaded.get("name", target.name),
+        "size_bytes": int(uploaded.get("size", size_bytes)),
+        "mime_type": uploaded.get("mimeType", mime_type),
+        "web_view_link": uploaded.get("webViewLink", f"https://drive.google.com/file/d/{uploaded['id']}/view"),
+        "folder_name": folder_name,
+    }
+
+
+def cleanup_gdrive_transfers(max_age_hours: float = 24.0, folder_name: str = TRANSFER_FOLDER_NAME) -> Dict[str, Any]:
+    """Delete files older than ``max_age_hours`` created by this app in the transfer folder."""
+    try:
+        access_token, auth_prompt = _AUTH_MANAGER.get_access_token_or_auth_prompt()
+        if auth_prompt is not None:
+            return auth_prompt
+        assert access_token is not None
+
+        folder_id = _get_or_create_transfer_folder(access_token, folder_name=folder_name)
+        cutoff_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - max_age_hours * 3600))
+        query = f"'{folder_id}' in parents and trashed = false and createdTime < '{cutoff_iso}'"
+        params = urllib.parse.urlencode({"q": query, "fields": "files(id,name)", "pageSize": "100"})
+        status, _, data = _http_json_request("GET", f"{DRIVE_FILES_URL}?{params}", access_token)
+        if status != 200:
+            raise GDriveError(f"Failed to list old transfer files: {data}")
+
+        deleted = []
+        for item in data.get("files") or []:
+            del_status, _, _ = _http_json_request("DELETE", f"{DRIVE_FILES_URL}/{item['id']}", access_token)
+            if del_status in (200, 204):
+                deleted.append({"id": item["id"], "name": item["name"]})
+    except GDriveError as exc:
+        return {"error": str(exc)}
+
+    return {"status": "ok", "deleted_count": len(deleted), "deleted": deleted}
+
+
+def gdrive_logout() -> Dict[str, Any]:
+    """Revoke and delete the local Google Drive OAuth token."""
+    return _AUTH_MANAGER.logout()
