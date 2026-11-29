@@ -1,0 +1,14 @@
+title = "Remote Harness MCP gitleaks config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Public Google OAuth 2.0 Device Flow client (drive.file non-sensitive scope only) in core/gdrive_transfer.py"
+paths = [
+    '''core/gdrive_transfer\.py''',
+]
+regexes = [
+    '''800657314988-up72ncpd1gq2gf1mf5pt5fm337sbuh5b\.apps\.googleusercontent\.com''',
+    '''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''',
+]

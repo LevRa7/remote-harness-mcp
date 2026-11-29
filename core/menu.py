@@ -35,6 +35,7 @@ import argparse
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -46,6 +47,9 @@ from core import control, domain, goal, paths, sandbox, schedule as schedule_mod
 from core import settings as node_settings, usage
 
 _NOTICE = ""
+_NOTICE_AT: float = 0.0
+_NOTICE_TTL_SEC: float = 10.0
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
 # ---------------------------------------------------------------------------
@@ -527,8 +531,16 @@ def ensure_link_key(env: Optional[Dict[str, str]] = None,
 
 
 def agent_log_path() -> str:
-    """The log of the installed node (the service keeps it in its own directory)."""
-    return os.path.join(install_dir(), "agent.log")
+    """The log of the installed node.
+
+    Per-user standalone installs (rhm-node.vbs on Windows, nohup in install.sh)
+    write to ``standalone.log``; machine services (rhm-service.ps1) and tunnel
+    nodes write to ``agent.log``.
+    """
+    directory = install_dir()
+    if node_mode(directory) == "standalone" and not _service_installed(directory):
+        return os.path.join(directory, "standalone.log")
+    return os.path.join(directory, "agent.log")
 
 
 def tail(path: str, lines: int = 12) -> List[str]:
@@ -887,9 +899,286 @@ def start_funnel(port: Optional[int] = None, timeout: float = 150.0) -> Tuple[bo
 # Rendering
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Service / node restart (R in TUI, `rhm restart` in CLI)
+# ---------------------------------------------------------------------------
+
+def _wait_standalone_health(port: int, timeout: float = 10.0) -> bool:
+    deadline = time.monotonic() + max(1.0, timeout)
+    while time.monotonic() < deadline:
+        if _probe_health(port):
+            return True
+        time.sleep(0.4)
+    return _probe_health(port)
+
+
+def _restart_windows_service(mode: str, port: int, directory: str) -> Tuple[bool, str]:
+    creation = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    # 1. Machine-wide Windows service install
+    if _service_installed(directory):
+        for svc_name in ("RemoteHarnessMCP", "AntigravityMesh"):
+            try:
+                res = subprocess.run(
+                    ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                     "-Command", f"if (Get-Service -Name '{svc_name}' -ErrorAction SilentlyContinue) {{ Restart-Service -Name '{svc_name}' -Force; exit 0 }} else {{ exit 3 }}"],
+                    capture_output=True, text=True, timeout=30, creationflags=creation,
+                )
+                if res.returncode == 0:
+                    _ALIVE_CACHE.clear()
+                    if mode == "standalone" and _wait_standalone_health(port, timeout=10.0):
+                        return True, f"service '{svc_name}' restarted (online :{port})"
+                    return True, f"Windows service '{svc_name}' restarted"
+            except Exception:
+                continue
+
+    # 2. Per-user standalone node (rhm-node.vbs in Startup) or tunnel node
+    target_pattern = r"core\.server" if mode == "standalone" else r"core\.agent"
+    stop_ps = (
+        f"Get-CimInstance Win32_Process | "
+        f"Where-Object {{ $_.CommandLine -match '{target_pattern}' -and $_.Name -match '^python' -and $_.ProcessId -ne {os.getpid()} }} | "
+        f"ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
+    )
+    try:
+        subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", stop_ps],
+            capture_output=True, text=True, timeout=15, creationflags=creation,
+        )
+    except Exception as exc:
+        return False, f"failed to stop running node: {exc}"
+
+    time.sleep(1.0)
+    appdata = os.environ.get("APPDATA") or ""
+    vbs_candidates = [
+        os.path.join(appdata, "Microsoft", "Windows", "Start Menu", "Programs", "Startup", "rhm-node.vbs"),
+        os.path.join(appdata, "Microsoft", "Windows", "Start Menu", "Programs", "Startup", "antigravity-mesh.vbs"),
+    ]
+    for vbs in vbs_candidates:
+        if vbs and os.path.isfile(vbs):
+            try:
+                subprocess.Popen(["wscript.exe", vbs], creationflags=creation)
+                _ALIVE_CACHE.clear()
+                if mode == "standalone":
+                    if _wait_standalone_health(port, timeout=10.0):
+                        return True, f"restarted (online :{port})"
+                    return False, f"launched {os.path.basename(vbs)}, but 127.0.0.1:{port} did not answer /health yet"
+                return True, f"restarted via {os.path.basename(vbs)}"
+            except Exception as exc:
+                return False, f"failed to launch {vbs}: {exc}"
+
+    # 3. Fallback: core.updater.restart_node
+    try:
+        from core import updater as _updater
+
+        res = _updater.restart_node(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        _ALIVE_CACHE.clear()
+        if res.get("ok"):
+            return True, f"restarted ({res.get('method', 'updater')})"
+        return False, str(res.get("error") or res.get("output") or "updater restart failed")
+    except Exception as exc:
+        return False, str(exc)
+
+
+def _restart_posix_service(mode: str, port: int, directory: str) -> Tuple[bool, str]:
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    # 1. systemd user service / launchd via core.updater
+    try:
+        from core import updater as _updater
+
+        home = os.path.expanduser("~")
+        has_supervisor = False
+        if sys.platform == "darwin":
+            has_supervisor = any(
+                os.path.isfile(os.path.join(home, "Library", "LaunchAgents", lbl + ".plist"))
+                for lbl in (_updater.LAUNCHD_LABEL, _updater.LEGACY_LAUNCHD_LABEL)
+            )
+        else:
+            has_supervisor = bool(shutil.which("systemctl")) and any(
+                os.path.isfile(os.path.join(home, ".config", "systemd", "user", u))
+                for u in (_updater.SYSTEMD_UNIT, _updater.LEGACY_SYSTEMD_UNIT)
+            )
+        if has_supervisor:
+            res = _updater.restart_node(repo_root)
+            _ALIVE_CACHE.clear()
+            if res.get("ok"):
+                return True, f"restarted ({res.get('method', 'supervisor')})"
+    except Exception:
+        pass
+
+    # 2. Standalone / Termux / nohup fallback
+    module_name = "core.server" if mode == "standalone" else "core.agent"
+    if shutil.which("pkill"):
+        subprocess.run(["pkill", "-f", f"python.*-m {module_name}"], capture_output=True, timeout=10)
+        time.sleep(0.8)
+
+    log_path = agent_log_path()
+    os.makedirs(os.path.dirname(log_path) or ".", exist_ok=True)
+    cmd = [sys.executable, "-u", "-m", module_name]
+    if mode == "standalone":
+        cmd += ["--host", "127.0.0.1", "--port", str(port)]
+    try:
+        with open(log_path, "a", encoding="utf-8") as log_handle:
+            subprocess.Popen(
+                cmd,
+                cwd=repo_root,
+                stdout=log_handle,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        _ALIVE_CACHE.clear()
+        if mode == "standalone":
+            if _wait_standalone_health(port, timeout=10.0):
+                return True, f"restarted (online :{port})"
+            return False, f"spawned {module_name}, but 127.0.0.1:{port} did not answer /health yet"
+        return True, f"restarted {module_name}"
+    except Exception as exc:
+        return False, f"failed to start {module_name}: {exc}"
+
+
+def _stop_windows_service(mode: str, directory: str) -> Tuple[bool, str]:
+    creation = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if _service_installed(directory):
+        for svc_name in ("RemoteHarnessMCP", "AntigravityMesh"):
+            try:
+                res = subprocess.run(
+                    ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                     "-Command", f"if (Get-Service -Name '{svc_name}' -ErrorAction SilentlyContinue) {{ Stop-Service -Name '{svc_name}' -Force; exit 0 }} else {{ exit 3 }}"],
+                    capture_output=True, text=True, timeout=30, creationflags=creation,
+                )
+                if res.returncode == 0:
+                    _ALIVE_CACHE.clear()
+                    return True, f"service '{svc_name}' stopped"
+            except Exception:
+                continue
+
+    target_pattern = r"core\.server" if mode == "standalone" else r"core\.agent"
+    stop_ps = (
+        f"Get-CimInstance Win32_Process | "
+        f"Where-Object {{ $_.CommandLine -match '{target_pattern}' -and $_.Name -match '^python' -and $_.ProcessId -ne {os.getpid()} }} | "
+        f"ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
+    )
+    try:
+        subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", stop_ps],
+            capture_output=True, text=True, timeout=15, creationflags=creation,
+        )
+        _ALIVE_CACHE.clear()
+        return True, "node stopped"
+    except Exception as exc:
+        return False, f"failed to stop node: {exc}"
+
+
+def _stop_posix_service(mode: str, directory: str) -> Tuple[bool, str]:
+    try:
+        from core import updater as _updater
+
+        home = os.path.expanduser("~")
+        if sys.platform == "darwin" and shutil.which("launchctl"):
+            for lbl in (_updater.LAUNCHD_LABEL, _updater.LEGACY_LAUNCHD_LABEL):
+                plist = os.path.join(home, "Library", "LaunchAgents", lbl + ".plist")
+                if os.path.isfile(plist):
+                    subprocess.run(["launchctl", "unload", plist], capture_output=True, timeout=15)
+                    _ALIVE_CACHE.clear()
+                    return True, f"launchd '{lbl}' stopped"
+        elif shutil.which("systemctl"):
+            for unit in (_updater.SYSTEMD_UNIT, _updater.LEGACY_SYSTEMD_UNIT):
+                unit_path = os.path.join(home, ".config", "systemd", "user", unit)
+                if os.path.isfile(unit_path):
+                    subprocess.run(["systemctl", "--user", "stop", unit], capture_output=True, timeout=15)
+                    _ALIVE_CACHE.clear()
+                    return True, f"systemd '{unit}' stopped"
+    except Exception:
+        pass
+
+    module_name = "core.server" if mode == "standalone" else "core.agent"
+    if shutil.which("pkill"):
+        subprocess.run(["pkill", "-f", f"python.*-m {module_name}"], capture_output=True, timeout=10)
+    _ALIVE_CACHE.clear()
+    return True, f"{module_name} stopped"
+
+
+def stop_service() -> Tuple[bool, str]:
+    """Stop the local Remote Harness MCP service/node."""
+    directory = install_dir()
+    mode = node_mode(directory)
+    if os.name == "nt":
+        return _stop_windows_service(mode, directory)
+    return _stop_posix_service(mode, directory)
+
+
+def restart_service() -> Tuple[bool, str]:
+    """Restart the local Remote Harness MCP service/node cleanly."""
+    directory = install_dir()
+    state_data = _autostart_state(directory)
+    mode = node_mode(directory)
+    port = _standalone_port(state_data) if state_data else DEFAULT_STANDALONE_PORT
+    if os.name == "nt":
+        return _restart_windows_service(mode, port, directory)
+    return _restart_posix_service(mode, port, directory)
+
+
+def _use_color(explicit: Optional[bool] = None) -> bool:
+    """True when ANSI styling should be emitted (interactive TTY, not NO_COLOR)."""
+    if explicit is not None:
+        return bool(explicit)
+    if os.environ.get("NO_COLOR"):
+        return False
+    return bool(_ANSI and sys.stdout.isatty())
+
+
+def _c(code: str, text: str, *, color: bool) -> str:
+    if not color or not text:
+        return text
+    return f"\x1b[{code}m{text}\x1b[0m"
+
+
+def _visible_len(text: str) -> int:
+    return len(_ANSI_RE.sub("", text))
+
+
+def _ljust(text: str, width: int) -> str:
+    pad = width - _visible_len(text)
+    return text + (" " * pad) if pad > 0 else text
+
+
+def _terminal_size() -> tuple:
+    size = shutil.get_terminal_size(fallback=(80, 24))
+    return max(20, size.columns), max(8, size.lines)
+
+
+def _fit(text: str, columns: int) -> str:
+    """One display line, never wider than *columns* visible characters (ANSI-aware)."""
+    if columns <= 1 or _visible_len(text) <= columns:
+        return text
+    limit = max(0, columns - 1)
+    out: List[str] = []
+    visible = 0
+    has_ansi = False
+    pos = 0
+    for match in _ANSI_RE.finditer(text):
+        chunk = text[pos:match.start()]
+        if chunk:
+            take = min(len(chunk), limit - visible)
+            if take > 0:
+                out.append(chunk[:take])
+                visible += take
+            if visible >= limit:
+                break
+        out.append(match.group(0))
+        has_ansi = True
+        pos = match.end()
+    if visible < limit and pos < len(text):
+        chunk = text[pos:]
+        out.append(chunk[:limit - visible])
+    result = "".join(out) + "\u2026"
+    if has_ansi:
+        result += "\x1b[0m"
+    return result
+
+
 def _render_lines(env: Dict[str, str], *, include_endpoint: bool = True,
                   include_log: bool = True,
-                  columns: Optional[int] = None) -> List[str]:
+                  columns: Optional[int] = None,
+                  color: bool = False) -> List[str]:
     env = dict(env)
     info = _endpoint_info(env)
     state = control.state()
@@ -897,56 +1186,109 @@ def _render_lines(env: Dict[str, str], *, include_endpoint: bool = True,
     token = info["token"]
     node = info["node"] or env.get("MESH_USER") or "?"
     lines: List[str] = []
-    lines.append("Remote Harness MCP  ·  rhm")
-    lines.append("=" * 72)
-    status = "ONLINE" if node_online(info, state) else "OFFLINE"
-    lines.append("Status: %-8s  Node: %-20s  Usage today: %s calls"
-                 % (status, node, usage.summary(days=1).get("events", 0)))
+
+    lbl = lambda s: _c("36", s, color=color)
+    dim = lambda s: _c("90", s, color=color)
+    keycap = lambda s: _c("1;97", s, color=color)
+
+    lines.append(_c("1;36", "Remote Harness MCP  ·  rhm", color=color))
+    lines.append(dim("═" * 72 if color else "=" * 72))
+
+    is_online = node_online(info, state)
+    is_paused = control.paused()
+    if is_paused:
+        status_badge = _c("1;93", "PAUSED  ", color=color)
+    elif is_online:
+        status_badge = _c("1;92", "● ONLINE", color=color) if color else "ONLINE  "
+    else:
+        status_badge = _c("1;91", "● OFFLINE", color=color) if color else "OFFLINE "
+    calls_today = usage.summary(days=1).get("events", 0)
+    lines.append(
+        "%s %s  %s %s  %s %s"
+        % (
+            lbl("Status:"),
+            status_badge,
+            lbl("Node:"),
+            _c("1;97", "%-18s" % node, color=color),
+            lbl("Usage today:"),
+            _c("97", "%s calls" % calls_today, color=color),
+        )
+    )
+
     if info["mode"] == "standalone":
         funnel = funnel_info()
         if funnel.get("host"):
             if not funnel.get("installed"):
-                lines.append("Funnel: OFF  ·  the Tailscale client is not installed")
+                lines.append("%s %s  %s" % (lbl("Funnel:"), _c("93", "OFF", color=color), dim("·  Tailscale client not installed")))
             elif funnel.get("state") != "Running":
-                lines.append("Funnel: OFF  ·  Tailscale: %s  (t - start)"
-                             % (funnel.get("state") or "not connected"))
+                lines.append(
+                    "%s %s  %s"
+                    % (
+                        lbl("Funnel:"),
+                        _c("93", "OFF", color=color),
+                        dim("·  Tailscale: %s  (t - start)" % (funnel.get("state") or "not connected")),
+                    )
+                )
             elif not funnel.get("funnel_on"):
-                lines.append("Funnel: https://%s  ·  serve config missing  (t - apply)"
-                             % funnel["host"])
+                lines.append(
+                    "%s %s  %s"
+                    % (
+                        lbl("Funnel:"),
+                        _c("93", "https://%s" % funnel["host"], color=color),
+                        dim("·  serve config missing  (t - apply)"),
+                    )
+                )
             else:
-                lines.append("Funnel: https://%s  (on)" % funnel["host"])
+                lines.append(
+                    "%s %s  %s"
+                    % (lbl("Funnel:"), _c("92", "https://%s" % funnel["host"], color=color), _c("92", "(on)", color=color))
+                )
+
     mode = state["access_mode"]
     labels = control.ACCESS_LABELS
     order = control.ACCESS_MODES
-    pretty = "   ".join(
-        ("[ %s ]" % labels[m]) if m == mode else ("  %s  " % labels[m]) for m in order
-    )
-    lines.append("Mode:  <  %s  >      (Tab / Left / Right)" % pretty)
+    parts = []
+    for m in order:
+        if m == mode:
+            pill_color = "1;93" if m == "full" else "1;96"
+            parts.append(_c(pill_color, "[ %s ]" % labels[m], color=color))
+        else:
+            parts.append(dim("  %s  " % labels[m]))
+    pretty = "   ".join(parts)
+    lines.append("%s  %s  %s  %s    %s" % (lbl("Mode:"), dim("<"), pretty, dim(">"), dim("(Tab / Left / Right)")))
+
     home = state["workspace"] or os.getcwd()
-    home_button = "  [d] edit"
+    home_button_plain = "  [d] edit"
     if columns:
-        # Keep the button visible: shrink the path, never the affordance.
-        room = max(8, columns - len("Home:  ") - len(home_button))
+        room = max(8, columns - len("Home:  ") - len(home_button_plain))
         home = _fit(home, room)
-    lines.append("Home:  %s%s" % (home, home_button))
+    home_button = "  %s %s" % (keycap("[d]"), dim("edit")) if color else home_button_plain
+    lines.append("%s  %s%s" % (lbl("Home:"), _c("97", home, color=color), home_button))
+
     isolated = sandbox.status()
     if isolated["enabled"]:
         lines.append(
-            "Isolation: ON  ·  %s  ·  %s  ·  network=%s  ·  %s"
+            "%s %s  %s"
             % (
-                isolated["workspace"],
-                isolated["container"],
-                "on" if isolated.get("network") else "off",
-                isolated.get("secure_runtime") or "docker-default",
+                lbl("Isolation:"),
+                _c("1;92", "ON", color=color),
+                dim("·  %s  ·  %s  ·  network=%s  ·  %s" % (
+                    isolated["workspace"],
+                    isolated["container"],
+                    "on" if isolated.get("network") else "off",
+                    isolated.get("secure_runtime") or "docker-default",
+                )),
             )
         )
     else:
-        lines.append("Isolation: OFF  (i strict · I with network — Docker/Podman)")
+        lines.append("%s %s  %s" % (lbl("Isolation:"), dim("OFF"), dim("(i strict · I with network — Docker/Podman)")))
+
     lock = state.get("remote_control") or {}
     if lock.get("enabled", True):
-        lines.append("Remote control: ON  (cabinet/MCP may change the switches; r — turn off)")
+        lines.append("%s %s  %s" % (lbl("Remote control:"), _c("92", "ON", color=color), dim("(cabinet/MCP may change switches; c — off)")))
     else:
-        lines.append("Remote control: OFF  (r — turn on; only this console can re-enable it)")
+        lines.append("%s %s  %s" % (lbl("Remote control:"), _c("93", "OFF", color=color), dim("(c — on; only this console can re-enable)")))
+
     if goal.enabled():
         lines.append(goal.summary_line())
     try:
@@ -954,18 +1296,34 @@ def _render_lines(env: Dict[str, str], *, include_endpoint: bool = True,
     except Exception:
         summary = {}
     if summary.get("active") or summary.get("pending_continuations"):
-        lines.append("Schedules: %d active · %d fired unacknowledged%s  (rhm schedule)"
-                     % (summary.get("active", 0), summary.get("pending_continuations", 0),
-                        (" · next %s" % summary["next_due"]) if summary.get("next_due") else ""))
+        lines.append(
+            "%s %s"
+            % (
+                lbl("Schedules:"),
+                _c("93", "%d active · %d fired unacknowledged%s" % (
+                    summary.get("active", 0),
+                    summary.get("pending_continuations", 0),
+                    (" · next %s" % summary["next_due"]) if summary.get("next_due") else "",
+                ), color=color) + "  " + dim("(rhm schedule)"),
+            )
+        )
     if _NOTICE:
-        lines.append("Note:  %s" % _NOTICE)
+        low = _NOTICE.lower()
+        if "error" in low or "failed" in low:
+            note_col = "1;91"
+        elif "restarting" in low:
+            note_col = "1;93"
+        else:
+            note_col = "1;92"
+        lines.append("%s  %s" % (lbl("Note:"), _c(note_col, _NOTICE, color=color)))
+
     lines.append("")
     if include_endpoint:
         if url:
-            lines.append("MCP endpoint:")
-            lines.append(url)
+            lines.append(lbl("MCP endpoint:"))
+            lines.append(_c("96", url, color=color))
             if token:
-                lines.append("Token: %s" % token)
+                lines.append("%s %s" % (lbl("Token:"), _c("33", token, color=color)))
             qr = qr_lines(url)
             if qr:
                 lines.append("")
@@ -977,86 +1335,94 @@ def _render_lines(env: Dict[str, str], *, include_endpoint: bool = True,
                              % env.get("MESH_USER"))
     lines.append("")
     if include_log:
-        lines.append("Agent log (%s):" % agent_log_path())
+        lines.append(lbl("Agent log (%s):" % agent_log_path()))
         lines.extend("  " + line for line in tail(agent_log_path(), 10))
         lines.append("")
-    lines.append("-" * 72)
-    lines.append("q quit   ? help   e QR/endpoint   o log   t funnel")
+    lines.append(dim("─" * 72 if color else "-" * 72))
+    if color:
+        lines.append(
+            "%s %s   %s %s   %s %s   %s %s   %s %s   %s %s"
+            % (
+                _c("1;91", "q", color=True), dim("stop/quit"),
+                keycap("?"), dim("help"),
+                keycap("e"), dim("QR/endpoint"),
+                keycap("o"), dim("log"),
+                keycap("t"), dim("funnel"),
+                _c("1;93", "r", color=True), dim("restart"),
+            )
+        )
+    else:
+        lines.append("q stop/quit   ? help   e QR/endpoint   o log   t funnel   r restart")
     if columns:
         lines = [_fit(line, columns) for line in lines]
     return lines
 
+
 def render(env: Dict[str, str]) -> str:
-    """Full menu text: ``--once`` and scripts get everything, no terminal fit."""
-    return "\n".join(_render_lines(env))
+    """Full menu text: ``--once`` and scripts get everything, plain text."""
+    return "\n".join(_render_lines(env, color=False))
 
 
-def _terminal_size() -> tuple:
-    size = shutil.get_terminal_size(fallback=(80, 24))
-    return max(20, size.columns), max(8, size.lines)
-
-
-def _fit(text: str, columns: int) -> str:
-    """One display line, never wider than the terminal."""
-    if columns <= 1 or len(text) <= columns:
-        return text[:columns]
-    return text[:max(0, columns - 1)] + "\u2026"
-
-
-def _frame(env: Dict[str, str], columns: int, rows: int) -> str:
-    """The interactive frame, fitted to the window, with the live key and QR.
-
-    The QR is placed beside the status block when the window is wide enough, or
-    under it when it is tall enough; if neither fits, the frame says which key
-    opens it full-screen. The token and URL are always visible.
-    """
+def _frame(env: Dict[str, str], columns: int, rows: int, *, color: Optional[bool] = None) -> str:
+    """The interactive frame, fitted to the window, keeping QR visible on main screen."""
+    use_color = _use_color(color)
     env = dict(env)
     info = _endpoint_info(env)
-    base = _render_lines(env, include_endpoint=False, include_log=False, columns=columns)
+    url = info["url"]
+    token = info["token"]
+    qr = qr_lines(url) if url else []
+    qr_width = max((_visible_len(line) for line in qr), default=0)
+
+    # Reserve width for the QR column up front so long paths or notices never push QR off-screen.
+    can_side_by_side = bool(qr and columns >= qr_width + 44)
+    left_budget = (columns - qr_width - 3) if can_side_by_side else columns
+
+    base = _render_lines(env, include_endpoint=False, include_log=False,
+                         columns=left_budget if can_side_by_side else columns,
+                         color=use_color)
     lines_ok = len(base) >= 2
-    hint = base[-1] if base else ""
     footer = base[-2:] if lines_ok else list(base)
     body = base[:-2] if lines_ok else []
 
-    url = info["url"]
-    token = info["token"]
-    endpoint = ["", "MCP endpoint:"]
+    # Re-fit footer to full terminal width (not shrunk to left_budget).
+    if can_side_by_side and lines_ok:
+        full_footer = _render_lines(env, include_endpoint=False, include_log=False,
+                                    columns=columns, color=use_color)[-2:]
+        footer = full_footer
+
+    lbl = lambda s: _c("36", s, color=use_color)
+    dim = lambda s: _c("90", s, color=use_color)
+    endpoint = ["", lbl("MCP endpoint:")]
     if url:
-        endpoint.append(_fit(url, columns))
+        endpoint.append(_fit(_c("96", url, color=use_color), columns))
     else:
         endpoint.append(_fit(info["hint"] or "not configured", columns))
     if token:
-        endpoint.append("Token: %s" % _fit(token, max(8, columns - 7)))
-    qr = qr_lines(url) if url else []
-    qr_width = max((len(line) for line in qr), default=0)
+        endpoint.append("%s %s" % (lbl("Token:"), _fit(_c("33", token, color=use_color), max(8, columns - 7))))
 
     def assemble(composed: List[str]) -> str:
         if len(composed) > rows:
-            # Keep the footer (separator + key hint) no matter how small the
-            # window is: without it the menu gives no way to quit.
             footer_keep = composed[-2:] if len(composed) >= 2 else composed
             room = max(0, rows - len(footer_keep) - 1)
             composed = composed[:room] + [
-                "\u2026 window is %dx%d: resize it, or run `rhm status`" % (columns, rows)
+                dim("\u2026 window is %dx%d: resize it, or run `rhm status`" % (columns, rows))
             ] + footer_keep
         return "\n".join(_fit(line, columns) for line in composed)
 
-    left_width = max((len(line) for line in body), default=0)
-    if qr and columns >= left_width + qr_width + 4 \
-            and rows >= max(len(body), len(qr)) + len(endpoint) + 2:
+    if can_side_by_side and rows >= max(len(body), len(qr)) + len(endpoint) + len(footer):
+        left_width = min(left_budget, max((_visible_len(line) for line in body), default=0))
         merged = []
         for index in range(max(len(body), len(qr))):
-            left = body[index] if index < len(body) else ""
+            left = _fit(body[index], left_width) if index < len(body) else ""
             right = qr[index] if index < len(qr) else ""
-            merged.append(left.ljust(left_width) + "  " + right)
+            merged.append(_ljust(left, left_width) + "   " + right)
         return assemble(merged + endpoint + footer)
 
-    if qr and columns >= qr_width \
-            and rows >= len(body) + len(endpoint) + len(qr) + 2:
+    if qr and columns >= qr_width and rows >= len(body) + len(endpoint) + len(qr) + len(footer) + 1:
         return assemble(body + endpoint + [""] + qr + footer)
 
     if qr:
-        endpoint.append("QR: press e (window is too small to show it here)")
+        endpoint.append(dim("QR: press e (window is too small to show it here)"))
     return assemble(body + endpoint + footer)
 
 
@@ -1164,12 +1530,13 @@ def _show_help(keys: "Keys", env: Dict[str, str]) -> None:
         "  d                    working directory",
         "  i                    isolation on/off (strict)",
         "  I                    isolation with network",
-        "  r                    remote control on/off",
+        "  c                    remote control on/off",
         "  p                    pause or resume calls",
         "  e                    MCP endpoint and QR code",
         "  t                    Tailscale: start it and re-apply the public Funnel",
+        "  r                    restart the node service (asks confirmation)",
         "  o                    open the agent log",
-        "  q                    quit",
+        "  q                    stop service and quit (asks confirmation)",
         "",
         "press any key to return",
     ]
@@ -1208,17 +1575,46 @@ def _choose_directory(keys: Keys) -> Optional[str]:
     return str(result.get("message") or "working directory changed")
 
 
+def _confirm(keys: Keys, prompt: str) -> bool:
+    """Ask an explicit yes/no confirmation in the console (accepts y/yes/д/да)."""
+    keys.restore()
+    try:
+        answer = input(f"\n{prompt} [y/N] ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    finally:
+        keys.resume()
+    return answer in ("y", "yes", "д", "да")
+
+
+def _set_notice(message: str) -> None:
+    global _NOTICE, _NOTICE_AT
+    _NOTICE = message
+    _NOTICE_AT = time.monotonic() if message else 0.0
+
+
 def run_menu() -> int:
-    global _NOTICE
+    global _NOTICE, _NOTICE_AT
     env = read_agent_env()
     with Keys() as keys:
         draw(env, force=True)
         while True:
             key = keys.read(1.0)
             if key:
-                _NOTICE = ""
+                _set_notice("")
+            elif _NOTICE and _NOTICE_AT and (time.monotonic() - _NOTICE_AT) >= _NOTICE_TTL_SEC:
+                _set_notice("")
             if key == "q":
-                break
+                if _confirm(keys, "Stop node service and quit?"):
+                    _set_notice("stopping service...")
+                    draw(env, force=True)
+                    ok, message = stop_service()
+                    sys.stdout.write("\n" + (("stop: " if ok else "stop failed: ") + message) + "\n")
+                    sys.stdout.flush()
+                    break
+                _set_notice("stop cancelled")
+                draw(env, force=True)
+                continue
             # Every mutation below goes through core.settings.apply, the same
             # entry point as `rhm` subcommands and the MCP/cabinet tool - so the
             # three surfaces validate identically and write the same audit line.
@@ -1264,7 +1660,7 @@ def run_menu() -> int:
                             {"action": "sandbox", "enabled": True, "workspace": target,
                              "network": True}, actor="tui")
                 _NOTICE = str(result.get("message") or result.get("error") or "")
-            elif key == "r":
+            elif key in ("c", "C"):
                 enabled = not bool(control.remote_control_state().get("enabled", True))
                 result = node_settings.apply(
                     {"action": "remote_control", "enabled": enabled}, actor="tui")
@@ -1276,6 +1672,14 @@ def run_menu() -> int:
             elif key == "t":
                 ok, message = start_funnel()
                 _NOTICE = ("funnel: " if ok else "funnel failed: ") + message
+            elif key in ("r", "R"):
+                if _confirm(keys, "Restart node service?"):
+                    _set_notice("restarting service...")
+                    draw(env, force=True)
+                    ok, message = restart_service()
+                    _set_notice(("restart: " if ok else "restart failed: ") + message)
+                else:
+                    _set_notice("restart cancelled")
             elif key == "o":
                 _open_log()
             elif key == "e":
@@ -1284,13 +1688,13 @@ def run_menu() -> int:
                 _show_help(keys, env)
             # Input prompts and external viewers leave their own text on screen,
             # so those keys force a repaint even when the frame is unchanged.
-            draw(env, force=key in ("d", "I", "o", "e", "?", "t"))
+            draw(env, force=key in ("d", "I", "o", "e", "?", "t", "r", "R"))
     sys.stdout.write("\n")
     return 0
 
 
 COMMANDS = ("status", "mode", "cd", "isolation", "remote-control", "pause", "resume",
-            "goal", "schedule", "funnel")
+            "goal", "schedule", "funnel", "restart", "stop")
 
 _TRUE = ("on", "true", "1", "yes")
 _FALSE = ("off", "false", "0", "no")
@@ -1407,6 +1811,22 @@ def _run_command(args: Any) -> int:
             print("address:   https://%s" % status["host"])
             print("loops to:  127.0.0.1:%d" % status["port"])
         return 0
+
+    if command == "restart":
+        ok, message = restart_service()
+        if args.json:
+            print(json.dumps({"ok": ok, "message": message}, ensure_ascii=False))
+        else:
+            print(("restart: " if ok else "rhm: restart failed: ") + message)
+        return 0 if ok else 2
+
+    if command == "stop":
+        ok, message = stop_service()
+        if args.json:
+            print(json.dumps({"ok": ok, "message": message}, ensure_ascii=False))
+        else:
+            print(("stop: " if ok else "rhm: stop failed: ") + message)
+        return 0 if ok else 2
 
     if command == "goal":
         return _run_goal(value, str(getattr(args, "text", "") or "").strip(), args.json)

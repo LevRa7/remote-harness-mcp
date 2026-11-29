@@ -185,7 +185,7 @@ def test_interactive_frame_fits_the_window(monkeypatch):
     lines = frame.splitlines()
     assert len(lines) <= 12, "a frame taller than the window scrolls the screen"
     assert all(len(line) <= 60 for line in lines), "wrapped lines smear the menu"
-    assert "q quit" in frame
+    assert "q stop/quit" in frame
 
 
 def test_virtual_keys_are_layout_independent():
@@ -231,7 +231,7 @@ def test_frame_shows_token_and_qr_hint_in_a_small_window():
     pytest.importorskip("qrcode")  # optional menu extra (requirements-menu.txt)
     env = {"MESH_USER": "node-one", "MESH_LINK_KEY": "lk_" + "a" * 32,
            "MESH_GATEWAY": "gw.test"}
-    frame = menu._frame(env, columns=80, rows=24)
+    frame = menu._frame(env, columns=60, rows=18)
     assert "Token: lk_" in frame
     assert "QR: press e" in frame
 
@@ -558,3 +558,75 @@ def test_the_installer_state_survives_a_bom(tmp_path):
         '\ufeff{"kind": "service", "mode": "standalone", "port": 8096,'
         ' "funnel": "pc.tailnet.ts.net"}', encoding="utf-8")
     assert menu._autostart_state(str(config))["funnel"] == "pc.tailnet.ts.net"
+
+
+def test_agent_log_path_picks_standalone_log_for_per_user_standalone(tmp_path, monkeypatch):
+    config = tmp_path / "user-standalone"
+    config.mkdir()
+    (config / "autostart.state.json").write_text(
+        '{"kind": "logon", "mode": "standalone", "port": 8096}', encoding="utf-8")
+    monkeypatch.setattr(menu, "install_dir", lambda: str(config))
+    assert menu.agent_log_path() == str(config / "standalone.log")
+
+
+def test_agent_log_path_keeps_agent_log_for_service_and_tunnel(tmp_path, monkeypatch):
+    service_dir = tmp_path / "service-standalone"
+    service_dir.mkdir()
+    (service_dir / "autostart.state.json").write_text(
+        '{"kind": "service", "mode": "standalone", "port": 8096}', encoding="utf-8")
+    monkeypatch.setattr(menu, "install_dir", lambda: str(service_dir))
+    assert menu.agent_log_path() == str(service_dir / "agent.log")
+
+    tunnel_dir = tmp_path / "tunnel"
+    tunnel_dir.mkdir()
+    (tunnel_dir / "autostart.state.json").write_text(
+        '{"kind": "logon", "mode": "tunnel"}', encoding="utf-8")
+    monkeypatch.setattr(menu, "install_dir", lambda: str(tunnel_dir))
+    assert menu.agent_log_path() == str(tunnel_dir / "agent.log")
+
+
+def test_render_shows_restart_hotkey_in_footer(monkeypatch, tmp_path):
+    monkeypatch.setattr(menu, "read_agent_env", lambda *args, **kwargs: {"MESH_USER": "n"})
+    monkeypatch.setattr(menu, "agent_log_path", lambda: str(tmp_path / "agent.log"))
+    text = menu.render(menu.read_agent_env())
+    assert "r restart" in text
+
+
+def test_restart_subcommand_invokes_restart_service(monkeypatch, capsys):
+    monkeypatch.setattr(menu, "restart_service", lambda: (True, "restarted (online)"))
+    assert menu.main(["restart"]) == 0
+    assert "restarted (online)" in capsys.readouterr().out
+
+    monkeypatch.setattr(menu, "restart_service", lambda: (False, "boom"))
+    assert menu.main(["restart", "--json"]) == 2
+    payload = json.loads(capsys.readouterr().out.strip())
+    assert payload == {"ok": False, "message": "boom"}
+
+
+def test_qr_stays_visible_with_long_restart_notice(monkeypatch):
+    monkeypatch.setattr(menu, "qr_lines", lambda url: ["######"] * 8)
+    monkeypatch.setattr(menu, "_NOTICE", "restart: restarted via rhm-node.vbs (online on 127.0.0.1:8096)")
+    env = {"MESH_USER": "node-one", "MESH_LINK_KEY": "lk_" + "a" * 32, "MESH_GATEWAY": "gw.test"}
+    frame = menu._frame(env, columns=100, rows=28, color=True)
+    assert "######" in frame
+    assert "\x1b[" in frame
+    for line in frame.splitlines():
+        assert menu._visible_len(line) <= 100
+
+
+def test_ansi_fit_preserves_visible_width():
+    colored = "\x1b[1;92mONLINE\x1b[0m  " + "x" * 50
+    fitted = menu._fit(colored, 20)
+    assert menu._visible_len(fitted) <= 20
+    assert fitted.endswith("\x1b[0m")
+
+
+def test_stop_subcommand_invokes_stop_service(monkeypatch, capsys):
+    monkeypatch.setattr(menu, "stop_service", lambda: (True, "node stopped"))
+    assert menu.main(["stop"]) == 0
+    assert "node stopped" in capsys.readouterr().out
+
+    monkeypatch.setattr(menu, "stop_service", lambda: (False, "denied"))
+    assert menu.main(["stop", "--json"]) == 2
+    payload = json.loads(capsys.readouterr().out.strip())
+    assert payload == {"ok": False, "message": "denied"}

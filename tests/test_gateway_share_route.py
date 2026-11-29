@@ -178,7 +178,7 @@ GATEWAY_ONLY_TOOLS = {"system_change", "system_write"}
 #: MESH_DEVICE / MESH_DEVICE_ACTIONS / MESH_DEVICE_PIM / MESH_READ_ONLY.
 GATEWAY_UNCONFIRMED_TOOLS = {
     "bash_exec", "run_job", "write_file", "edit_file", "job_kill",
-    "share_file", "serve_dir", "unshare",
+    "share_gdrive", "share_file", "serve_dir", "unshare",
     "device_control", "device_capture", "device_messages",
     # A screenshot writes one PNG on the node and reads the screen: nothing is
     # installed, removed or published, so the client is not interrupted for it.
@@ -314,7 +314,7 @@ def test_the_four_share_tools_are_advertised(tmp_path, monkeypatch):
     advertised = {tool["name"] for tool in json.loads(response.body)["result"]["tools"]}
     assert {"share_file", "serve_dir", "share_list", "unshare"} <= advertised
     assert {t["name"] for t in gateway.SHARE_TOOL_SPECS} == {
-        "share_file", "serve_dir", "share_list", "unshare"}
+        "share_gdrive", "share_file", "serve_dir", "share_list", "unshare"}
 
 
 def test_share_specs_carry_a_usable_input_schema():

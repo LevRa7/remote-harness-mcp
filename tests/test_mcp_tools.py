@@ -115,11 +115,11 @@ def test_tools_surface_contains_all_tools():
         # Public shares, last so the pre-existing surface keeps its order. The
         # deployed gateway advertises the same four names; the internal relay
         # ("_http_share") is deliberately not part of TOOLS.
+        "share_gdrive",
         "share_file",
         "serve_dir",
         "share_list",
         "unshare",
-        "share_gdrive",
     ]
     for spec in mcp_tools.TOOLS:
         assert spec["description"]
