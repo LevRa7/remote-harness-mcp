@@ -261,8 +261,20 @@ def _button_flags(button: str) -> Tuple[int, int]:
     return MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP
 
 
+def desktop_input_enabled() -> bool:
+    """Return False when desktop input is explicitly disabled via MESH_ENABLE_DESKTOP_INPUT."""
+    raw = os.environ.get("MESH_ENABLE_DESKTOP_INPUT")
+    if raw is None or str(raw).strip() == "":
+        return True
+    return str(raw).strip().lower() not in ("0", "false", "no", "off")
+
+
 def execute_desktop_input(args: Dict[str, Any], *, user32: Any = None) -> Dict[str, Any]:
     """Execute a desktop mouse/keyboard action on Windows interactive sessions."""
+    if not desktop_input_enabled():
+        return {
+            "error": "desktop_input_disabled: desktop input is disabled on this node (MESH_ENABLE_DESKTOP_INPUT=0)."
+        }
     action = str(args.get("action") or "").strip().lower()
     if action not in DESKTOP_INPUT_ACTIONS:
         return {"error": f"invalid action {action!r}; expected one of {', '.join(DESKTOP_INPUT_ACTIONS)}"}
@@ -301,8 +313,8 @@ def execute_desktop_input(args: Dict[str, Any], *, user32: Any = None) -> Dict[s
         if args.get("x") is None or args.get("y") is None:
             return {"error": "move requires integer x and y coordinates"}
         x, y = int(args["x"]), int(args["y"])
-        nx, ny = to_absolute_coords(x, y, bounds)
-        _send_inputs(user32, [_mouse_input(nx, ny, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)])
+        if not user32.SetCursorPos(x, y):
+            return {"error": f"SetCursorPos({x}, {y}) failed"}
         return {"ok": True, "action": "move", "x": x, "y": y}
 
     if action == "click":
@@ -314,12 +326,12 @@ def execute_desktop_input(args: Dict[str, Any], *, user32: Any = None) -> Dict[s
             return {"error": f"invalid button {button!r}; expected one of {', '.join(MOUSE_BUTTONS)}"}
         count = max(1, min(3, int(args.get("count") or 1)))
         down_flag, up_flag = _button_flags(button)
-        nx, ny = to_absolute_coords(x, y, bounds)
-        move_evt = _mouse_input(nx, ny, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)
-        events: List[Any] = [move_evt]
+        if not user32.SetCursorPos(x, y):
+            return {"error": f"SetCursorPos({x}, {y}) failed"}
+        events: List[Any] = []
         for _ in range(count):
-            events.append(_mouse_input(nx, ny, 0, down_flag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK))
-            events.append(_mouse_input(nx, ny, 0, up_flag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK))
+            events.append(_mouse_input(0, 0, 0, down_flag))
+            events.append(_mouse_input(0, 0, 0, up_flag))
         _send_inputs(user32, events)
         return {"ok": True, "action": "click", "x": x, "y": y, "button": button, "count": count}
 
@@ -333,23 +345,14 @@ def execute_desktop_input(args: Dict[str, Any], *, user32: Any = None) -> Dict[s
         if button not in MOUSE_BUTTONS:
             return {"error": f"invalid button {button!r}; expected one of {', '.join(MOUSE_BUTTONS)}"}
         down_flag, up_flag = _button_flags(button)
-        nx1, ny1 = to_absolute_coords(x, y, bounds)
-        nx2, ny2 = to_absolute_coords(to_x, to_y, bounds)
-        _send_inputs(
-            user32,
-            [
-                _mouse_input(nx1, ny1, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK),
-                _mouse_input(nx1, ny1, 0, down_flag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK),
-            ],
-        )
+        if not user32.SetCursorPos(x, y):
+            return {"error": f"SetCursorPos({x}, {y}) failed"}
+        _send_inputs(user32, [_mouse_input(0, 0, 0, down_flag)])
         time.sleep(0.05)
-        _send_inputs(
-            user32,
-            [
-                _mouse_input(nx2, ny2, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK),
-                _mouse_input(nx2, ny2, 0, up_flag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK),
-            ],
-        )
+        if not user32.SetCursorPos(to_x, to_y):
+            _send_inputs(user32, [_mouse_input(0, 0, 0, up_flag)])
+            return {"error": f"SetCursorPos({to_x}, {to_y}) failed"}
+        _send_inputs(user32, [_mouse_input(0, 0, 0, up_flag)])
         return {"ok": True, "action": "drag", "x": x, "y": y, "to_x": to_x, "to_y": to_y, "button": button}
 
     if action == "scroll":
@@ -357,10 +360,11 @@ def execute_desktop_input(args: Dict[str, Any], *, user32: Any = None) -> Dict[s
         delta_x = int(args.get("delta_x") or 0)
         if delta_y == 0 and delta_x == 0:
             return {"error": "scroll requires non-zero delta_y or delta_x"}
-        events = []
         if args.get("x") is not None and args.get("y") is not None:
-            nx, ny = to_absolute_coords(int(args["x"]), int(args["y"]), bounds)
-            events.append(_mouse_input(nx, ny, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK))
+            sx, sy = int(args["x"]), int(args["y"])
+            if not user32.SetCursorPos(sx, sy):
+                return {"error": f"SetCursorPos({sx}, {sy}) failed"}
+        events = []
         if delta_y != 0:
             events.append(_mouse_input(0, 0, ctypes.c_uint32(delta_y * WHEEL_DELTA).value, MOUSEEVENTF_WHEEL))
         if delta_x != 0:
@@ -374,12 +378,18 @@ def execute_desktop_input(args: Dict[str, Any], *, user32: Any = None) -> Dict[s
             return {"error": "type_text requires a non-empty text string"}
         if len(text) > 4096:
             return {"error": "text exceeds 4096 character limit"}
-        utf16 = text.encode("utf-16-le")
-        code_units = [int.from_bytes(utf16[i : i + 2], "little") for i in range(0, len(utf16), 2)]
+        normalized = text.replace("\r\n", "\n").replace("\r", "\n")
         events = []
-        for unit in code_units:
-            events.append(_key_input(vk=0, scan=unit, flags=KEYEVENTF_UNICODE))
-            events.append(_key_input(vk=0, scan=unit, flags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP))
+        for idx, segment in enumerate(normalized.split("\n")):
+            if segment:
+                utf16 = segment.encode("utf-16-le")
+                code_units = [int.from_bytes(utf16[i : i + 2], "little") for i in range(0, len(utf16), 2)]
+                for unit in code_units:
+                    events.append(_key_input(vk=0, scan=unit, flags=KEYEVENTF_UNICODE))
+                    events.append(_key_input(vk=0, scan=unit, flags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP))
+            if idx < normalized.count("\n"):
+                events.append(_key_input(vk=0x0D, scan=0, flags=0))
+                events.append(_key_input(vk=0x0D, scan=0, flags=KEYEVENTF_KEYUP))
         _send_inputs(user32, events)
         return {"ok": True, "action": "type_text", "chars": len(text)}
 
