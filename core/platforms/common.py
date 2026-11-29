@@ -75,10 +75,6 @@ def gb(value_bytes: Any) -> float:
     return round(to_float(value_bytes) / GB, 1)
 
 
-def mb(value_bytes: Any) -> float:
-    return round(to_float(value_bytes) / MB, 1)
-
-
 def human_gb(gigabytes: float) -> str:
     """``15.4G`` - short enough for a table, precise enough to act on."""
     return "%.1fG" % to_float(gigabytes)
@@ -217,6 +213,6 @@ def load_average() -> Optional[Tuple[float, float, float]]:
 
 __all__ = [
     "GB", "MB", "cores", "disk_usage", "disks_block", "gb", "hostname",
-    "human_gb", "iso_local", "load_average", "load_block", "mb", "memory_block",
+    "human_gb", "iso_local", "load_average", "load_block", "memory_block",
     "pct", "processes_block", "read_int", "read_text", "run_argv", "to_float",
 ]

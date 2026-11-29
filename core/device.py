@@ -93,7 +93,6 @@ from core import paths
 #: while :func:`scenario` says which collector path to take.
 _IS_WINDOWS = os.name == "nt"
 _SYSTEM = platform.system()
-_IS_DARWIN = _SYSTEM == "Darwin"
 #: Windows: keep console windows from flashing for every probe.
 _POPEN_FLAGS = 0x08000000 if _IS_WINDOWS else 0
 
@@ -101,13 +100,6 @@ _POPEN_FLAGS = 0x08000000 if _IS_WINDOWS else 0
 SECTIONS: Tuple[str, ...] = (
     "device", "battery", "network", "locale", "time", "hardware",
     "storage", "cameras", "microphones", "sensors",
-)
-
-#: Sections that answer from local files in milliseconds on every platform.
-#: ``system_info`` uses this set: it is the "cheap and always interesting" half,
-#: while ``device_info`` can ask for everything.
-CHEAP_SECTIONS: Tuple[str, ...] = (
-    "device", "battery", "locale", "time", "hardware", "storage",
 )
 
 #: Sections that need an external tool, a permission or a slow profiler. They are
@@ -497,16 +489,6 @@ def _termux_json(command: str, args: Sequence[str] = (), timeout: float = DEFAUL
         return {"ok": True, "value": json.loads(text), "raw": text}
     except Exception:
         return {"ok": True, "value": text, "raw": text}
-
-
-def _cmd_report(result: Dict[str, Any]) -> Dict[str, Any]:
-    """Turn a termux result into the fields a block needs (``fix`` included)."""
-    if result.get("ok"):
-        return {"value": result.get("value")}
-    fields = {"reason": result.get("reason") or "the command did not answer"}
-    if result.get("fix"):
-        fields["fix"] = result["fix"]
-    return fields
 
 
 # ---------------------------------------------------------------------------

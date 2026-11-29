@@ -26,9 +26,6 @@ from core.platforms import png
 _GRAPHICS = "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"
 _COREFOUNDATION = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
 
-#: ``kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little``.
-_BGRA_LITTLE = 0x1 | 0x2000
-
 _CG = None
 _CF = None
 _LOADED = False

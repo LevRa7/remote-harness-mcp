@@ -32,17 +32,6 @@ _EMPTY: Dict[str, Any] = {
 }
 
 
-def _windows_cpu_usage_pct(sample_seconds: float = 0.1) -> float:
-    """Measured CPU utilisation on Windows (kept for callers that import it).
-
-    Windows has no load average; ``GetSystemTimes`` difference over a short
-    sample is the utilisation every other Windows tool reports.
-    """
-    from core.platforms.windows import telemetry
-
-    return float(telemetry.cpu_percent(sample_seconds) or 0.0)
-
-
 def get_host_vitals() -> Dict[str, Any]:
     """CPU load, RAM and disk of this host, in the shape every consumer expects.
 
