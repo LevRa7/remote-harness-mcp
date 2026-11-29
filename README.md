@@ -487,6 +487,8 @@ https://<your-node-name>.<your-tailnet>.ts.net/sse?token=<your_secret_token>
 
 Clients that support bearer tokens in headers can continue using the generated token link shown by the installer.
 
+> **Tip for long Gemini sessions:** `access_token` defaults to 1 hour (`3600`s). If an active chat hits `401` after 1 hour without automatically calling `/oauth/token`, opening the connector details page (or starting a new chat) refreshes the session state. To avoid 1-hour expirations in long chats, you can set `MESH_OAUTH_TOKEN_TTL=604800` (7 days) or `2592000` (30 days) in `standalone.env`—keeping in mind the trade-off that a leaked `access_token` remains usable without `refresh_token`/`client_secret` until it expires (delete `standalone.oauth_tokens.json` and restart to revoke all issued tokens immediately).
+
 ### 3. Give it a task
 
 > *"Show system_vitals and list the 5 biggest folders in my home directory."*
