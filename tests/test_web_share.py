@@ -89,7 +89,7 @@ PRE_EXISTING_TOOLS = (
 #: Desktop capture, added next to the telemetry tools it answers with. It is its
 #: own group because a screenshot is not "pre-existing", but it sits *inside* the
 #: legacy block: `mesh_status`, `system_info`, `system_vitals`, then this one.
-DESKTOP_TOOLS = ("screen_capture",)
+DESKTOP_TOOLS = ("screen_capture", "desktop_input")
 
 #: The legacy block as it is advertised now: the pre-existing order with the
 #: desktop tool inserted at the position it was added to.
@@ -164,7 +164,7 @@ def test_the_share_tools_are_the_last_four_and_do_not_disturb_the_rest():
     assert names[settings_at:device_at] == list(SETTINGS_TOOLS)
     assert names[device_at:shares_at] == list(DEVICE_TOOLS)
     assert tuple(names[shares_at:]) == SHARE_TOOLS
-    assert len(names) == 34, (
+    assert len(names) == 35, (
         "the node must advertise 16 legacy tools, screen_capture, read_media, win_places, "
         "batch_read, batch_edit, run_script, fs_index, node_control, schedule, 4 device tools and 5 share tools")
 
