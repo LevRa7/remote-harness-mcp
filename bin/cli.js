@@ -2,7 +2,6 @@
 const { spawn } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
-const http = require('http');
 const https = require('https');
 const os = require('os');
 const path = require('path');
@@ -125,15 +124,36 @@ function downloadInstaller(name, target, done) {
   // backtick was executed by the shell before the installer ever saw it.
   const url = `${INSTALLER_BASE}/${name}`;
   const request = (current, redirects) => {
-    const client = current.startsWith('https:') ? https : http;
-    client.get(current, (response) => {
+    let parsed;
+    try {
+      parsed = new URL(current);
+    } catch (err) {
+      done(new Error(`invalid installer URL: ${current}`));
+      return;
+    }
+    if (parsed.protocol !== 'https:') {
+      done(new Error(`refusing non-HTTPS installer URL: ${parsed.toString()}`));
+      return;
+    }
+    https.get(parsed.toString(), (response) => {
       if ([301, 302, 303, 307, 308].includes(response.statusCode) && response.headers.location) {
         response.resume();
         if (redirects <= 0) {
           done(new Error('too many redirects'));
           return;
         }
-        request(new URL(response.headers.location, current).toString(), redirects - 1);
+        let nextUrl;
+        try {
+          nextUrl = new URL(response.headers.location, parsed);
+        } catch (err) {
+          done(new Error(`invalid redirect URL: ${response.headers.location}`));
+          return;
+        }
+        if (nextUrl.protocol !== 'https:') {
+          done(new Error(`refusing non-HTTPS redirect: ${nextUrl.toString()}`));
+          return;
+        }
+        request(nextUrl.toString(), redirects - 1);
         return;
       }
       if (response.statusCode !== 200) {

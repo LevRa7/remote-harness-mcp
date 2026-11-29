@@ -19,8 +19,8 @@ if exist "%LOCALAPPDATA%\Programs\RemoteHarnessMCP\bin\rhm.env" (
 )
 
 for %%P in ("%LOCALAPPDATA%\Programs\Python\Launcher\py.exe" "%SystemRoot%\py.exe") do (
-    if exist %%~P (
-        %%~P -3 -m core.menu %*
+    if exist "%%~P" (
+        "%%~P" -3 -m core.menu %*
         exit /b %ERRORLEVEL%
     )
 )

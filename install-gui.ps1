@@ -290,7 +290,16 @@ function Get-DefaultLanguage {
 
 function Quote-Arg {
     param([string]$Value)
-    return '"' + ($Value -replace '"', '\"') + '"'
+    $clean = if ($null -eq $Value) { '' } else { ($Value -replace '[\r\n]+', '') }
+    return '"' + ($clean -replace '"', '\"') + '"'
+}
+
+function Assert-SafeRemoteArg {
+    param([string]$Name, [string]$Value)
+    if ([string]::IsNullOrEmpty($Value)) { return }
+    if ($Value.StartsWith('-') -or ($Value -notmatch '^[A-Za-z0-9._:@/-]+$')) {
+        throw "Invalid $Name value: contains disallowed characters."
+    }
 }
 
 function Get-DeviceInfo {
@@ -704,8 +713,14 @@ function New-ConsoleInstallerSteps {
         # install.ps1 raises UAC itself and re-runs elevated, so the wizard keeps
         # one pipeline step and still captures the URL that step prints.
         if ($Mode -eq 'admin') { $argList += '-AdminService' }
-        if ($Node) { $argList += @('-User', (Quote-Arg $Node)) }
-        if ($Domain) { $argList += @('-Gateway', (Quote-Arg $Domain)) }
+        if ($Node) {
+            Assert-SafeRemoteArg -Name 'Node' -Value $Node
+            $argList += @('-User', (Quote-Arg $Node))
+        }
+        if ($Domain) {
+            Assert-SafeRemoteArg -Name 'Domain' -Value $Domain
+            $argList += @('-Gateway', (Quote-Arg $Domain))
+        }
         if ($Token) { $argList += @('-Token', (Quote-Arg $Token)) }
     }
     # The administrator service is a switch on the chosen variant, not a variant
@@ -735,9 +750,12 @@ function New-ConsoleInstallerSteps {
 function New-SshSteps {
     param([string]$Target, [int]$Port, [string]$Domain)
 
+    if ($Target) { Assert-SafeRemoteArg -Name 'Target' -Value $Target }
+    if ($Domain) { Assert-SafeRemoteArg -Name 'Domain' -Value $Domain }
+
     $steps = New-Object System.Collections.ArrayList
-    $sshOptions = @('-o', 'StrictHostKeyChecking=no', '-o', 'BatchMode=yes')
-    $scpOptions = @('-o', 'StrictHostKeyChecking=no', '-o', 'BatchMode=yes')
+    $sshOptions = @('-o', 'StrictHostKeyChecking=accept-new', '-o', 'BatchMode=yes')
+    $scpOptions = @('-o', 'StrictHostKeyChecking=accept-new', '-o', 'BatchMode=yes')
     $remoteRoot = '~/remote-harness-mcp'
 
     # 1. create the destination tree. ssh joins the trailing arguments with

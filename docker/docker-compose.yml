@@ -24,6 +24,10 @@ services:
       MESH_LANG: ${MESH_LANG:-en}
     volumes:
       - rhm-config:/data
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     # No ports: the node dials the gateway over the reverse tunnel, so it needs no
     # inbound listener. Add one only for --mode=standalone.
 

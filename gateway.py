@@ -11,7 +11,6 @@ import logging
 import os
 import re
 import secrets
-import shutil
 import socket
 import struct
 import tempfile
@@ -445,10 +444,6 @@ def new_link_key() -> str:
     return LINK_KEY_PREFIX + secrets.token_hex(16)
 
 
-def is_link_key(value: str) -> bool:
-    return bool(value) and str(value).startswith(LINK_KEY_PREFIX)
-
-
 def token_matches_device(entry: dict, token: str) -> bool:
     """True when *token* is this node's device token (hashed or legacy plaintext)."""
     if not token:
@@ -514,10 +509,6 @@ def request_credential(request: Request) -> tuple[str, str]:
     if query:
         return query, "query"
     return "", "none"
-
-
-def get_request_token(request: Request) -> str:
-    return request_credential(request)[0]
 
 
 def credential_denial(entry: dict, source: str) -> str:
@@ -776,27 +767,6 @@ def remote_tool_error(res):
     if res.get("exit_code") not in (None, 0) and set(res.keys()) <= {"exit_code", "stdout", "stderr"}:
         return str(res.get("stderr") or res.get("stdout") or f"remote call failed with exit code {res.get('exit_code')}")
     return None
-
-
-async def node_goal_brief(user: str, timeout: float = 2.5) -> str:
-    """The objective recorded on the node, for the session instructions.
-
-    Best effort and time-bounded: an old node answers "Unknown tool: goal" and an
-    offline one is slow, so a missing objective must never delay or fail the
-    handshake.
-    """
-    try:
-        result = await asyncio.wait_for(
-            call_remote_tool(user, "goal", {"action": "get"}), timeout)
-    except Exception:
-        return ""
-    if not isinstance(result, dict) or result.get("error"):
-        return ""
-    goal = result.get("goal") or {}
-    if not isinstance(goal, dict) or goal.get("status") != "active":
-        return ""
-    text = str(goal.get("text") or "").strip()
-    return text[:600]
 
 
 async def node_schedule_brief(user: str, timeout: float = 3.0, limit: int = 3) -> str:
@@ -1177,14 +1147,14 @@ async def api_register(request: Request):
             "message": f"Username '{clean_user}' is reserved for system services."
         }, status_code=400)
 
-    raw_mac = data.get("mac_address", "").strip()
+    raw_mac = str(data.get("mac_address", "") or "").strip()[:64]
     clean_mac = ""
     if raw_mac:
         mac_hex = re.sub(r"[^0-9a-fA-F]", "", raw_mac).lower()
         if len(mac_hex) == 12:
             clean_mac = ":".join(mac_hex[i:i+2] for i in range(0, 12, 2))
         else:
-            clean_mac = raw_mac.lower()
+            clean_mac = raw_mac.lower()[:32]
 
     clean_os = str(data.get("os", "")).strip()[:100]
     clean_arch = str(data.get("arch", "")).strip()[:40]
@@ -1305,6 +1275,8 @@ async def api_register(request: Request):
 PAIR_TTL_SECONDS = 600
 PAIR_MAX_PENDING = 200
 PAIR_MAX_PER_IP = max(1, int(os.environ.get("MESH_PAIR_MAX_PER_IP", "3").strip() or 3))
+PAIR_MAX_ATTEMPTS = max(1, int(os.environ.get("MESH_PAIR_MAX_ATTEMPTS", "60").strip() or 60))
+PAIR_POLL_RATE_LIMIT = max(1, int(os.environ.get("MESH_PAIR_POLL_RATE_LIMIT", "60").strip() or 60))
 PAIR_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"   # no 0/O/1/I confusables
 ADMIN_TOKEN = os.environ.get("MESH_ADMIN_TOKEN", "").strip()
 
@@ -1362,6 +1334,12 @@ def admin_authorised(request: Request) -> bool:
         peer = request.client.host if request.client else ""
         if peer not in ("127.0.0.1", "::1"):
             logger.warning("Admin API refused from a non-loopback peer")
+            return False
+        if (request.headers.get("x-forwarded-for") or "").strip() or (request.headers.get("x-real-ip") or "").strip():
+            logger.warning("Admin API refused: proxy headers present while MESH_ADMIN_REQUIRE_LOCALHOST=1")
+            return False
+        if client_ip(request) not in ("127.0.0.1", "::1"):
+            logger.warning("Admin API refused from a non-loopback client_ip")
             return False
     if not any(tokens_equal(supplied, candidate) for candidate in tokens):
         return False
@@ -1432,7 +1410,7 @@ async def device_pair_start(request: Request):
     logger.info("Pairing code %s issued (host=%s)", code, pending_pairs[code]["hostname"] or "?")
     return JSONResponse({
         "pair_code": code,
-        "pair_url": f"{PUBLIC_BASE_URL}/pair?code={code}",
+        "pair_url": f"{PUBLIC_BASE_URL}/account/pair?code={code}",
         "expires_in": PAIR_TTL_SECONDS,
         "message": (
             "Approve this code with POST /v1/devices/pair/{code}/approve and an "
@@ -1442,6 +1420,13 @@ async def device_pair_start(request: Request):
 
 
 async def device_pair_status(request: Request):
+    if request.method == "OPTIONS":
+        return Response(status_code=204, headers={"Allow": "GET, OPTIONS", "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "*"})
+    if rate_limited("pair_poll", client_ip(request), limit=PAIR_POLL_RATE_LIMIT):
+        return JSONResponse(
+            {"error": "rate_limited", "message": "Too many pairing status requests from this address."},
+            status_code=429,
+        )
     code = (request.path_params.get("code") or "").strip().upper()
     purge_pairs()
     pair = pending_pairs.get(code)
@@ -1451,7 +1436,12 @@ async def device_pair_status(request: Request):
             status_code=404,
         )
     if not pair["approved"]:
-        pair["attempts"] += 1
+        if pair.get("attempts", 0) >= PAIR_MAX_ATTEMPTS:
+            return JSONResponse(
+                {"error": "too_many_attempts", "message": "Too many polling attempts for this pairing code."},
+                status_code=429,
+            )
+        pair["attempts"] = pair.get("attempts", 0) + 1
         return JSONResponse({
             "status": "pending",
             "expires_in": max(0, int(pair["expires_at"] - time.time())),
@@ -4377,6 +4367,8 @@ async def public_share_endpoint(request: Request) -> Response:
     slug, _, sub_path = rest.partition("/")
     if not SHARE_SLUG_RE.match(slug):
         return _share_response(404, "not found")
+    if "\x00" in sub_path or "\\" in sub_path or ".." in sub_path:
+        return _share_response(400, "invalid path")
 
     method = request.method.upper()
     if method not in SHARE_METHODS:
@@ -4401,7 +4393,16 @@ async def public_share_endpoint(request: Request) -> Response:
         return _share_response(502, "bad gateway")
     try:
         status = int(result["status"])
-        body = base64.b64decode(result.get("body_b64") or "")
+    except Exception:
+        return _share_response(502, "bad gateway")
+    body_b64 = result.get("body_b64") or ""
+    if not isinstance(body_b64, str):
+        return _share_response(502, "bad gateway")
+    if len(body_b64) > (SHARE_RELAY_MAX_BYTES * 4 // 3) + 4:
+        logger.warning("share relay for '%s' refused an oversized base64 body (%d chars)", user, len(body_b64))
+        return _share_response(413, "share response too large")
+    try:
+        body = base64.b64decode(body_b64)
     except Exception:
         return _share_response(502, "bad gateway")
     if len(body) > SHARE_RELAY_MAX_BYTES:

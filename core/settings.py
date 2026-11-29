@@ -185,6 +185,9 @@ def _apply(data: Dict[str, Any], action: str, actor: str, remote: bool) -> Dict[
         return _mode(data, actor, remote)
 
     if action in ("pause", "resume"):
+        if action == "resume" and actor == "mcp":
+            return {"error": "node_paused: a remote caller cannot resume a paused node. "
+                             "Resume it at the machine (rhm) or in the cabinet."}
         paused = control.set_paused(action == "pause")
         return _ok(action, actor, "node %s" % ("paused" if paused else "resumed"))
 
@@ -242,12 +245,19 @@ def _sandbox(data: Dict[str, Any], actor: str) -> Dict[str, Any]:
     network = bool(data.get("network", False))
     current = control.sandbox_state()
 
+    if control.access_mode() == "read_only":
+        return {"error": "read_only: isolation cannot be modified while the node is read-only"}
+
     if not enabled:
+        if actor == "mcp":
+            return {"error": "sandbox_protected: a remote caller cannot disable isolation. "
+                             "Disable it at the machine (rhm) or in the cabinet."}
         sandbox.disable(current)
         return _ok("sandbox", actor, "isolation disabled")
 
-    if control.access_mode() == "read_only":
-        return {"error": "read_only: isolation cannot be started while the node is read-only"}
+    if network and actor == "mcp":
+        return {"error": "sandbox_protected: a remote caller cannot enable network access "
+                         "in the isolated container. Enable it at the machine (rhm) or in the cabinet."}
 
     workspace = str(data.get("workspace") or "").strip()
     if not workspace:

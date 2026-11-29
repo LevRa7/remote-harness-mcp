@@ -179,7 +179,13 @@ def test_a_paused_node_still_answers_status_and_resume():
     assert "error" not in mcp_tools.call_tool("node_control", {"action": "status"})
     assert "node_paused" in mcp_tools.call_tool("list_dir", {})["error"]
 
-    resumed = mcp_tools.call_tool("node_control", {"action": "resume"})
+    # A model (actor="mcp") cannot lift pause on its own.
+    refused = mcp_tools.call_tool("node_control", {"action": "resume"})
+    assert "node_paused" in refused["error"]
+    assert control.paused() is True
+
+    # The logged-in cabinet (web) or local operator (cli/tui) can resume.
+    resumed = mcp_tools.call_tool("node_control", {"action": "resume", "_origin": "web"})
     assert "error" not in resumed
     assert control.paused() is False
     assert "error" not in mcp_tools.call_tool("list_dir", {})
@@ -212,7 +218,13 @@ def test_isolation_can_be_started_and_stopped_remotely(tmp_path, monkeypatch):
     assert started == [os.path.realpath(str(project))]
     assert result["state"]["sandbox"]["enabled"] is True
 
-    stopped = mcp_tools.call_tool("node_control", {"action": "sandbox", "enabled": False})
+    # A model (actor="mcp") cannot disable isolation once enabled.
+    refused_stop = mcp_tools.call_tool("node_control", {"action": "sandbox", "enabled": False})
+    assert "error" in refused_stop
+    assert control.sandbox_state() is not None
+
+    # The logged-in cabinet (web) can stop isolation.
+    stopped = mcp_tools.call_tool("node_control", {"action": "sandbox", "enabled": False, "_origin": "web"})
     assert "error" not in stopped
     assert control.sandbox_state() is None
 

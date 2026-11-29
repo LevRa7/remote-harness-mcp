@@ -43,6 +43,19 @@ server {
     # The installers, the node bootstrap payload and the public file shares.
     include /etc/nginx/snippets/remote-harness-mcp.conf;
 
+    # Admin control endpoints are localhost-only by default (use SSH tunnel or
+    # local curl on 127.0.0.1:8096 rather than exposing them through the public vhost).
+    location ~ ^/v1/devices/(.+/approve|[^/]+/revoke|[^/]+/rotate-token(?:/finish)?)$ {
+        allow 127.0.0.1;
+        allow ::1;
+        deny all;
+        proxy_pass http://127.0.0.1:8096;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
     # The MCP surface: SSE and Streamable HTTP stream, so buffering stays off.
     location / {
         proxy_pass http://127.0.0.1:8096;

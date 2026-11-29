@@ -77,6 +77,9 @@ if ($FromWorkingTree) {
     $source = $worktree
 }
 
+$hadNodeAuthToken = Test-Path Env:NODE_AUTH_TOKEN
+$prevNodeAuthToken = if ($hadNodeAuthToken) { $env:NODE_AUTH_TOKEN } else { $null }
+
 try {
     Set-Location $source
     $version = Version-FromModule $source
@@ -96,13 +99,12 @@ try {
     }
 
     # A granular access token (npm settings -> Access Tokens, "Bypass 2FA") is passed
-    # per command and never written to ~/.npmrc, so the logged-in session stays as it
-    # is and nothing secret is left behind.
-    $npmExtra = @()
-    if ($AuthToken) { $npmExtra = @("--//registry.npmjs.org/:_authToken=$AuthToken") }
+    # via NODE_AUTH_TOKEN (never as a CLI argument or written to ~/.npmrc), and
+    # cleared in the finally block so nothing secret is exposed or left behind.
+    if ($AuthToken) { $env:NODE_AUTH_TOKEN = $AuthToken }
 
     if (-not $DryRun) {
-        $who = npm @npmExtra whoami 2>$null
+        $who = npm whoami 2>$null
         if ($LASTEXITCODE -ne 0 -or -not $who) {
             throw "not logged in to npm. Run 'npm login --auth-type=web' (it authorizes a token from the browser session) or pass -AuthToken."
         }
@@ -119,7 +121,7 @@ try {
     # the alias alone still waits for the main version to resolve first.
     if ($Stage -ne 'alias') {
         Write-Host "`n== 1/4 remote-harness-mcp@$version ==" -ForegroundColor Cyan
-        & npm @npmExtra @publishArgs
+        & npm @publishArgs
         if ($LASTEXITCODE -ne 0) { throw "npm publish failed for remote-harness-mcp@$version" }
     } else {
         Write-Host "`n(stage=alias: remote-harness-mcp is not published from this run)" -ForegroundColor Yellow
@@ -128,7 +130,7 @@ try {
     if ($DryRun) {
         Write-Host "`n== 2/4 alias (dry run only) ==" -ForegroundColor Cyan
         Push-Location (Join-Path $source 'npm\gemini-computer-use')
-        try { & npm @npmExtra @publishArgs } finally { Pop-Location }
+        try { & npm @publishArgs } finally { Pop-Location }
         if ($LASTEXITCODE -ne 0) { throw 'npm publish --dry-run failed for the alias' }
         Write-Host "`ndry run complete: nothing was published" -ForegroundColor Green
         exit 0
@@ -154,7 +156,7 @@ try {
     Write-Host "`n== 3/4 gemini-computer-use@$version ==" -ForegroundColor Cyan
     Push-Location (Join-Path $source 'npm\gemini-computer-use')
     try {
-        & npm @npmExtra @publishArgs
+        & npm @publishArgs
         $aliasCode = $LASTEXITCODE
     } finally { Pop-Location }
     if ($aliasCode -ne 0) { throw 'npm publish failed for the alias' }
@@ -181,6 +183,13 @@ try {
     Write-Host "  npx remote-harness-mcp@$version --version"
     Write-Host "  npx gemini-computer-use@$version --version"
 } finally {
+    if ($AuthToken) {
+        if ($hadNodeAuthToken) {
+            $env:NODE_AUTH_TOKEN = $prevNodeAuthToken
+        } else {
+            Remove-Item Env:NODE_AUTH_TOKEN -ErrorAction SilentlyContinue
+        }
+    }
     if ($worktree) {
         Set-Location $repo
         git -C $repo worktree remove --force $worktree 2>$null | Out-Null

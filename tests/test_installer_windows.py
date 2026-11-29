@@ -151,7 +151,7 @@ def test_every_shipping_surface_carries_the_ops_directory():
     with open(os.path.join(REPO, "deploy_gateway.sh"), "r", encoding="utf-8") as handle:
         deploy = handle.read()
     assert "ops/windows/agent-watchdog.ps1" in deploy
-    assert "$WWW_DIR/ops" in deploy
+    assert ("$WWW_DIR/ops" in deploy or "$Q_WWW_DIR/ops" in deploy)
 
     installer = _text()
     assert "ops/windows/agent-watchdog.ps1" in installer, "the HTTP bootstrap must fetch the watchdog"

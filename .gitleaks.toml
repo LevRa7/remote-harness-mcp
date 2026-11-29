@@ -5,6 +5,7 @@ useDefault = true
 
 [allowlist]
 description = "Public Google OAuth 2.0 Device Flow client (drive.file non-sensitive scope only) in core/gdrive_transfer.py"
+condition = "AND"
 paths = [
     '''core/gdrive_transfer\.py''',
 ]

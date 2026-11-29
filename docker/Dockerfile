@@ -27,9 +27,14 @@ RUN apt-get update \
 WORKDIR /opt/remote-harness-mcp
 COPY . .
 RUN python3 -m pip install --no-cache-dir websockets \
- && chmod +x install.sh docker/entrypoint.sh
+ && chmod +x install.sh docker/entrypoint.sh \
+ && useradd --system --create-home --home-dir /home/rhm --shell /bin/bash rhm \
+ && mkdir -p /data /data/cache \
+ && chown -R rhm:rhm /data /opt/remote-harness-mcp
 
 VOLUME ["/data"]
+
+USER rhm
 
 # tini is PID 1: it forwards SIGTERM/SIGINT to the entrypoint's agent and reaps
 # the children a tool call leaves behind.

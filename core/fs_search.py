@@ -191,6 +191,9 @@ def iter_files_bfs(
     stats.setdefault("skipped_errors", 0)
     stats.setdefault("timed_out", 0)
 
+    base_real_norm = os.path.normcase(os.path.realpath(base))
+    base_prefix_norm = base_real_norm.rstrip(os.sep) + os.sep
+
     if os.path.isfile(base):
         yield base, os.path.basename(base)
         return
@@ -239,6 +242,15 @@ def iter_files_bfs(
                         if max_depth is None or depth < max_depth:
                             subdirs.append((entry.path, rel_path, depth + 1))
                     else:
+                        if _is_reparse_or_symlink(entry):
+                            try:
+                                target_real = os.path.normcase(os.path.realpath(entry.path))
+                            except OSError:
+                                stats["skipped_errors"] += 1
+                                continue
+                            if target_real != base_real_norm and not target_real.startswith(base_prefix_norm):
+                                stats["skipped_errors"] += 1
+                                continue
                         yield entry.path, rel_path
         except OSError:
             stats["skipped_errors"] += 1
@@ -330,14 +342,6 @@ _REGEX_META_CHARS: FrozenSet[str] = frozenset(".^$*+?{}[]\\|()")
 def _is_literal_regex(pattern: str) -> bool:
     """Return True when *pattern* has no regex metacharacters and can match literally."""
     return bool(pattern) and not any(ch in _REGEX_META_CHARS for ch in pattern)
-
-
-def _is_probably_binary(path: str) -> bool:
-    try:
-        with open(path, "rb") as handle:
-            return b"\x00" in handle.read(4096)
-    except OSError:
-        return True
 
 
 def format_grep_compact(matches: Sequence[Dict[str, Any]], root_path: str) -> str:

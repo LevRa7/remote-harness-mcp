@@ -777,25 +777,89 @@ function Test-ElevatedSession {
     }
 }
 
+function Set-ServiceSecurityAcl {
+    param([string]$PayloadDir, [string]$ConfigDirPath)
+    if ($PayloadDir -and (Test-Path -LiteralPath $PayloadDir)) {
+        try {
+            icacls $PayloadDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" /grant:r "Administrators:(OI)(CI)F" /grant:r "Users:(OI)(CI)RX" /T /C | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                icacls $PayloadDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" /grant:r "*S-1-5-32-544:(OI)(CI)F" /grant:r "*S-1-5-32-545:(OI)(CI)RX" /T /C | Out-Null
+            }
+        } catch { }
+    }
+    if ($ConfigDirPath -and (Test-Path -LiteralPath $ConfigDirPath)) {
+        try {
+            icacls $ConfigDirPath /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" /grant:r "Administrators:(OI)(CI)F" /T /C | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                icacls $ConfigDirPath /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" /grant:r "*S-1-5-32-544:(OI)(CI)F" /T /C | Out-Null
+            }
+        } catch { }
+        foreach ($secretName in @("service.env", "agent.env", "standalone.env")) {
+            $secretPath = Join-Path $ConfigDirPath $secretName
+            if (Test-Path -LiteralPath $secretPath) {
+                try {
+                    icacls $secretPath /inheritance:r /grant:r "SYSTEM:F" /grant:r "Administrators:F" | Out-Null
+                    if ($LASTEXITCODE -ne 0) {
+                        icacls $secretPath /inheritance:r /grant:r "*S-1-5-18:F" /grant:r "*S-1-5-32-544:F" | Out-Null
+                    }
+                } catch { }
+            }
+        }
+    }
+}
+
+function Sync-ProtectedServicePayload {
+    param([string]$SourceDir)
+    $programFilesRoot = if ($env:ProgramFiles) { $env:ProgramFiles } else { "C:\Program Files" }
+    $protectedDir = Join-Path $programFilesRoot "RemoteHarnessMCP"
+    $srcNorm = [System.IO.Path]::GetFullPath($SourceDir).TrimEnd("\")
+    $dstNorm = [System.IO.Path]::GetFullPath($protectedDir).TrimEnd("\")
+    if (-not (Test-Path -LiteralPath $protectedDir)) {
+        New-Item -ItemType Directory -Path $protectedDir -Force | Out-Null
+    }
+    if ($srcNorm -ine $dstNorm) {
+        $items = @("core", "ops", "bin", "skills", "install.ps1", "package.json", "requirements.txt")
+        foreach ($item in $items) {
+            $srcPath = Join-Path $srcNorm $item
+            if (Test-Path -LiteralPath $srcPath) {
+                Copy-Item -LiteralPath $srcPath -Destination $dstNorm -Recurse -Force -ErrorAction Stop
+            }
+        }
+    }
+    return $dstNorm
+}
+
 function Register-McpServiceTask {
     param([string]$ConfigDirPath, [string]$PayloadDir, [string]$Language)
     $taskName = "RemoteHarnessMCPService"
-    $scriptPath = Join-Path $PayloadDir "ops\windows\rhm-service.ps1"
-    if (-not (Test-Path -LiteralPath $scriptPath)) {
+    $sourceScript = Join-Path $PayloadDir "ops\windows\rhm-service.ps1"
+    if (-not (Test-Path -LiteralPath $sourceScript)) {
         if ($Language -eq "ru") {
-            Write-Host "[!] Не найден ${scriptPath}: службу MCP зарегистрировать нельзя." -ForegroundColor Red
+            Write-Host "[!] Не найден ${sourceScript}: службу MCP зарегистрировать нельзя." -ForegroundColor Red
         } else {
-            Write-Host "[!] $scriptPath is missing: the MCP service cannot be registered." -ForegroundColor Red
+            Write-Host "[!] $sourceScript is missing: the MCP service cannot be registered." -ForegroundColor Red
         }
         return $false
     }
+    try {
+        $servicePayloadDir = Sync-ProtectedServicePayload -SourceDir $PayloadDir
+    } catch {
+        if ($Language -eq "ru") {
+            Write-Host "[!] Не удалось скопировать файлы службы в защищённый каталог Program Files: $($_.Exception.Message)" -ForegroundColor Red
+        } else {
+            Write-Host "[!] Could not stage service payload in Program Files: $($_.Exception.Message)" -ForegroundColor Red
+        }
+        return $false
+    }
+    Set-ServiceSecurityAcl -PayloadDir $servicePayloadDir -ConfigDirPath $ConfigDirPath
+    $scriptPath = Join-Path $servicePayloadDir "ops\windows\rhm-service.ps1"
     # A full path, not "powershell.exe": a boot-time task runs before any user
     # PATH exists, and the system one is not guaranteed to carry the
     # WindowsPowerShell directory either.
     $servicePowerShell = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
     if (-not (Test-Path -LiteralPath $servicePowerShell)) { $servicePowerShell = "powershell.exe" }
     try {
-        $action = New-ScheduledTaskAction -Execute $servicePowerShell -WorkingDirectory $PayloadDir -Argument ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -NonInteractive -File "' + $scriptPath + '"')
+        $action = New-ScheduledTaskAction -Execute $servicePowerShell -WorkingDirectory $servicePayloadDir -Argument ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -NonInteractive -File "' + $scriptPath + '"')
         $trigger = New-ScheduledTaskTrigger -AtStartup
         $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
         $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit (New-TimeSpan -Days 3650)
@@ -1215,24 +1279,17 @@ if (-not $ScriptDir -or -not (Test-Path "$ScriptDir\core\agent.py")) {
     $files = @(
         "core/__init__.py",
         "core/agent.py",
-        "core/agent_harness.py",
-        "core/code_cache.py",
         "core/control.py",
         "core/device.py",
         "core/domain.py",
         "core/goal.py",
-        "core/hooks.py",
         "core/mcp_tools.py",
         "core/menu.py",
         "core/paths.py",
         "core/policies.py",
-        "core/policy.py",
         "core/rekey.py",
-        "core/redact.py",
-        "core/rescue.py",
         "core/sandbox.py",
         "core/schedule.py",
-        "core/schemas.py",
         "core/server.py",
         "core/landing.py",
         # read_media: the file-to-content-block pipeline (MCP image/audio blocks).
@@ -1243,9 +1300,7 @@ if (-not $ScriptDir -or -not (Test-Path "$ScriptDir\core\agent.py")) {
         # One trust store for fetch_url and self-update (bundle -> certifi -> OS).
         "core/tls.py",
         "core/settings.py",
-        "core/subagents.py",
         "core/termux.py",
-        "core/triggers.py",
         "core/updater.py",
         "core/usage.py",
         "core/version.py",
@@ -1871,6 +1926,7 @@ if ($Mode -eq "standalone") {
             ("MESH_SERVICE_MODE=server"),
             ("MESH_SERVICE_PORT=" + $Port)
         ) | Out-File -FilePath $serviceEnvFile -Encoding ASCII
+        if (Test-ElevatedSession) { Set-ServiceSecurityAcl -PayloadDir "" -ConfigDirPath $ConfigDir }
         Show-ServiceDesktopNote
 
         $serviceOk = $false
@@ -2252,6 +2308,18 @@ MESH_GATEWAY=$Gateway
 MESH_USER=$AssignedUser
 MESH_TOKEN=$AssignedToken
 "@ | Out-File -FilePath $envFile -Encoding utf8
+if ($AdminService) {
+    try {
+        icacls $envFile /inheritance:r /grant:r "SYSTEM:F" /grant:r "Administrators:F" | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            icacls $envFile /inheritance:r /grant:r "*S-1-5-18:F" /grant:r "*S-1-5-32-544:F" | Out-Null
+        }
+    } catch { }
+} else {
+    try {
+        icacls $envFile /inheritance:r /grant:r ("$($env:USERNAME):F") | Out-Null
+    } catch { }
+}
 
 # agent.env carries only the legacy MESH_GATEWAY, which core/domain.py honours for
 # the tunnel but never for the links a node publishes. The domain file is what
@@ -2312,6 +2380,7 @@ if ($AdminService) {
         ("MESH_PYTHON=" + $pyExeOnly),
         ("MESH_CONFIG_DIR=" + $ConfigDir)
     ) | Out-File -FilePath $serviceEnvFile -Encoding ASCII
+    if (Test-ElevatedSession) { Set-ServiceSecurityAcl -PayloadDir "" -ConfigDirPath $ConfigDir }
     Show-ServiceDesktopNote
 
     $serviceOk = $false
@@ -2379,16 +2448,27 @@ if ($AdminService) {
         Remove-Item -LiteralPath $legacyStartupVbs -Force -ErrorAction SilentlyContinue
         Write-Host "[OK] Removed the pre-rename Startup entry agy-agent.vbs." -ForegroundColor Green
     }
+    function ConvertTo-VbsLiteral {
+        param([string]$Value)
+        if ($null -eq $Value) { return "" }
+        return ($Value -replace '[\r\n]+', '' -replace '"', '""')
+    }
     $pyExeForVbs = $pyExeOnly
     $agentLog = "$ConfigDir\agent.log"
+    $vbsGateway = ConvertTo-VbsLiteral $Gateway
+    $vbsUser = ConvertTo-VbsLiteral $AssignedUser
+    $vbsToken = ConvertTo-VbsLiteral $AssignedToken
+    $vbsScriptDir = ConvertTo-VbsLiteral $ScriptDir
+    $vbsPyExe = ConvertTo-VbsLiteral $pyExeForVbs
+    $vbsAgentLog = ConvertTo-VbsLiteral $agentLog
     @"
     Set WshShell = CreateObject("WScript.Shell")
-    WshShell.Environment("PROCESS")("MESH_GATEWAY") = "$Gateway"
-    WshShell.Environment("PROCESS")("MESH_USER") = "$AssignedUser"
-    WshShell.Environment("PROCESS")("MESH_TOKEN") = "$AssignedToken"
-    WshShell.CurrentDirectory = "$ScriptDir"
+    WshShell.Environment("PROCESS")("MESH_GATEWAY") = "$vbsGateway"
+    WshShell.Environment("PROCESS")("MESH_USER") = "$vbsUser"
+    WshShell.Environment("PROCESS")("MESH_TOKEN") = "$vbsToken"
+    WshShell.CurrentDirectory = "$vbsScriptDir"
     ' Log the output so a silent autostart failure can be diagnosed later.
-    WshShell.Run "cmd /c """"$pyExeForVbs"" -u -m core.agent >> """"$agentLog"""" 2>&1""", 0, False
+    WshShell.Run "cmd /c """"$vbsPyExe"" -u -m core.agent >> """"$vbsAgentLog"""" 2>&1""", 0, False
 "@ | Out-File -FilePath $startupVbs -Encoding Unicode
 
 # Tray icon: a per-user observer/controller. It reads the same heartbeat and

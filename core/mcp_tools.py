@@ -25,6 +25,7 @@ Public interface::
 
 from __future__ import annotations
 
+import base64
 import fnmatch
 import glob as _glob
 import hashlib
@@ -35,6 +36,7 @@ import locale
 import mimetypes
 import os
 import re
+import shlex
 import shutil
 import signal as _signal
 import socket
@@ -169,20 +171,6 @@ def cmd_argv() -> List[str]:
     """argv prefix of cmd.exe (present on every Windows). ``/d`` skips AutoRun,
     ``/s`` keeps the quoting of the whole command intact, ``/c`` runs and exits."""
     return _platform_shell.cmd_argv(os.environ.get("COMSPEC"))
-
-
-def default_windows_shell() -> Tuple[str, List[str]]:
-    """PowerShell when present, cmd.exe otherwise.
-
-    Windows never defaults to bash: a stock box has no bash, the ``bash`` on PATH
-    is usually the WSL launcher (a different filesystem and process namespace),
-    and Git Bash is a third-party extra. Both cmd.exe and PowerShell ship with
-    the OS, and PowerShell can do everything cmd.exe can, so it is the default.
-    """
-    ps = powershell_argv()
-    if ps:
-        return ("powershell", ps)
-    return ("cmd", cmd_argv())
 
 
 def command_shell() -> Tuple[str, List[str]]:
@@ -570,7 +558,6 @@ _READ_ONLY_ALLOWED = frozenset({
     "glob_find",
     "win_places",
     "batch_read",
-    "win_places",
     "job_output",
     "job_list",
     "share_list",
@@ -582,10 +569,6 @@ _READ_ONLY_ALLOWED = frozenset({
     # command and touches no project file, so recording it stays available in
     # read-only mode (that is exactly when a goal is worth writing down).
     "goal",
-    # Live USB / rescue (parallel workstream): inspection stays available in
-    # read-only mode; rescue_action is intentionally NOT here and is refused
-    # centrally until its own dry-run/confirmation gate is wired.
-    "rescue_info",
     "_http_share",
 })
 
@@ -2590,24 +2573,6 @@ def _tool_edit_file(args: Dict[str, Any]) -> Dict[str, Any]:
 # Tool 8: grep_search
 # ---------------------------------------------------------------------------
 
-def _is_probably_binary(path: str) -> bool:
-    try:
-        with open(path, "rb") as handle:
-            return b"\x00" in handle.read(4096)
-    except Exception:
-        return True
-
-
-def _iter_files(base: str):
-    if os.path.isfile(base):
-        yield base
-        return
-    for root, dirs, files in os.walk(base):
-        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
-        for name in files:
-            yield os.path.join(root, name)
-
-
 def _parse_optional_depth(value: Any) -> Optional[int]:
     if value is None:
         return None
@@ -2706,11 +2671,6 @@ def _tool_grep_search(args: Dict[str, Any]) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Tool 9: glob_find
 # ---------------------------------------------------------------------------
-
-def _skip_path(path: str) -> bool:
-    parts = path.split(os.sep)
-    return any(part in _SKIP_DIRS for part in parts)
-
 
 def _tool_glob_find(args: Dict[str, Any]) -> Dict[str, Any]:
     try:
@@ -3121,23 +3081,51 @@ def _tool_run_script(args: Dict[str, Any]) -> Dict[str, Any]:
         timeout_sec = _clamp_int(args.get("timeout_sec"), 1, MAX_TIMEOUT_SEC, 25)
         max_chars = _max_chars(args.get("max_chars"))
 
-        scripts_dir = paths.cache_path("scripts")
-        os.makedirs(scripts_dir, exist_ok=True)
-        script_path = os.path.join(scripts_dir, "rhm_script_%s%s" % (uuid.uuid4().hex[:12], _SCRIPT_EXT[lang]))
+        isolated = control.sandbox_state()
+        script_name = "rhm_script_%s%s" % (uuid.uuid4().hex[:12], _SCRIPT_EXT[lang])
+        container_cmd = ""
+        if isolated:
+            ws = os.path.realpath(str(isolated.get("workspace") or _WORKSPACE))
+            scripts_dir = os.path.join(ws, ".rhm-sandbox", "tmp")
+            os.makedirs(scripts_dir, exist_ok=True)
+            script_path = os.path.join(scripts_dir, script_name)
+            container_script = "/workspace/.rhm-sandbox/tmp/%s" % script_name
+            if lang == "python":
+                interp_cmd = "python3 -u %s" % shlex.quote(container_script)
+            elif lang == "powershell":
+                interp_cmd = "pwsh -NoProfile -File %s" % shlex.quote(container_script)
+            elif lang == "cmd":
+                interp_cmd = "cmd.exe /c %s" % shlex.quote(container_script)
+            else:
+                interp_cmd = "bash %s" % shlex.quote(container_script)
+            rel_cwd = os.path.relpath(os.path.realpath(target_cwd), ws)
+            if rel_cwd and rel_cwd != "." and not rel_cwd.startswith(".."):
+                container_cwd = "/workspace/" + rel_cwd.replace("\\", "/")
+                container_cmd = "cd %s && %s" % (shlex.quote(container_cwd), interp_cmd)
+            else:
+                container_cmd = interp_cmd
+        else:
+            scripts_dir = paths.cache_path("scripts")
+            os.makedirs(scripts_dir, exist_ok=True)
+            script_path = os.path.join(scripts_dir, script_name)
+
         with open(script_path, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(code)
 
         if background:
-            import sys
-            ps_prefix = "& " if command_shell()[0] == "powershell" else ""
-            if lang == "python":
-                cmd = '%s"%s" -u "%s"' % (ps_prefix, sys.executable, script_path)
-            elif lang == "powershell":
-                cmd = 'powershell -NoProfile -ExecutionPolicy Bypass -File "%s"' % script_path
-            elif lang == "cmd":
-                cmd = 'cmd.exe /c "%s"' % script_path
+            if isolated:
+                cmd = container_cmd
             else:
-                cmd = 'bash "%s"' % script_path
+                import sys
+                ps_prefix = "& " if command_shell()[0] == "powershell" else ""
+                if lang == "python":
+                    cmd = '%s"%s" -u "%s"' % (ps_prefix, sys.executable, script_path)
+                elif lang == "powershell":
+                    cmd = 'powershell -NoProfile -ExecutionPolicy Bypass -File "%s"' % script_path
+                elif lang == "cmd":
+                    cmd = 'cmd.exe /c "%s"' % script_path
+                else:
+                    cmd = 'bash "%s"' % script_path
             job_res = _tool_run_job({"command": cmd, "cwd": target_cwd})
             if isinstance(job_res, dict) and "error" not in job_res:
                 job_res["script_path"] = script_path
@@ -3146,9 +3134,18 @@ def _tool_run_script(args: Dict[str, Any]) -> Dict[str, Any]:
             return job_res
 
         t0 = time.monotonic()
-        argv = _script_argv(lang, script_path)
+        if isolated:
+            argv = sandbox.exec_argv(container_cmd, isolated)
+            if not argv:
+                try:
+                    os.remove(script_path)
+                except OSError:
+                    pass
+                return {"error": "sandbox is active but exec_argv could not be constructed"}
+        else:
+            argv = _script_argv(lang, script_path)
         popen_kwargs: Dict[str, Any] = {
-            "cwd": target_cwd,
+            "cwd": None if isolated else target_cwd,
             "env": _child_env(),
             "stdin": subprocess.DEVNULL,
             "capture_output": True,
@@ -3236,14 +3233,17 @@ def _tool_fs_index(args: Dict[str, Any]) -> Dict[str, Any]:
             return {"ok": all(r.get("ok") for r in results), "action": "refresh", "background": False, "results": results}
 
         if action == "schedule":
+            if not _shell_enabled():
+                return {"error": SHELL_DISABLED_ERROR}
             import sys
             every_sec = _clamp_int(args.get("every_sec"), 60, 86400, 1800)
             label = str(args.get("label") or "fs-index-refresh").strip()
-            roots_literal = json.dumps(roots)
-            cmd = '"%s" -c "import json; from core.fs_index import default_index; idx = default_index(); [idx.refresh_root(r) for r in %s]"' % (
-                sys.executable,
-                roots_literal.replace('"', '\"'),
-            )
+            roots_b64 = base64.b64encode(json.dumps(roots).encode("utf-8")).decode("ascii")
+            cmd = (
+                '"%s" -c "import base64, json; from core.fs_index import default_index; '
+                'idx = default_index(); '
+                '[idx.refresh_root(r) for r in json.loads(base64.b64decode(\'%s\').decode(\'utf-8\'))]"'
+            ) % (sys.executable, roots_b64)
             return _tool_schedule({
                 "action": "set",
                 "label": label,
@@ -3281,11 +3281,6 @@ class _OutputBudget(object):
             if len(take) < len(chunk) and not self.notified:
                 handle.write(b"\n... [job output truncated at 64 MB] ...\n")
                 self.notified = True
-
-
-def _jobs_root() -> str:
-    os.makedirs(_JOBS_DIR, exist_ok=True)
-    return _JOBS_DIR
 
 
 def _job_dir(job_id: str) -> str:
@@ -3347,16 +3342,6 @@ def _pid_alive(pid: Any, start_time: Any = None) -> bool:
         return bool(platforms.backend().pid_alive(pid_int, marker))
     except Exception:
         return False
-
-
-def _pid_alive_windows(pid: int) -> bool:
-    """Liveness probe for Windows.
-
-    ``os.kill(pid, 0)`` must never be used there: any signal other than
-    CTRL_C/CTRL_BREAK goes to TerminateProcess, so the "probe" would kill the
-    very job it checks.
-    """
-    return platforms.backend("windows").pid_alive(int(pid))
 
 
 def _duration_from_meta(meta: Dict[str, Any]) -> Optional[float]:
@@ -3952,7 +3937,14 @@ def _tool_http_share(args: Dict[str, Any]) -> Dict[str, Any]:
 # Tool 15: git_status & git_diff (read-only, shell=False, hooks disabled)
 # ---------------------------------------------------------------------------
 
-_GIT_SAFE_PREFIX = ("git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=")
+_GIT_SAFE_PREFIX = (
+    "git",
+    "-c", "core.fsmonitor=false",
+    "-c", "core.hooksPath=",
+    "-c", "diff.external=",
+    "-c", "core.pager=cat",
+    "-c", "protocol.ext.allow=never",
+)
 _GIT_DEFAULT_TIMEOUT = 15
 _GIT_MAX_TIMEOUT = 60
 
@@ -4045,7 +4037,7 @@ def _tool_git_diff(args: Dict[str, Any]) -> Dict[str, Any]:
             if ref.startswith("-"):
                 return {"error": "invalid git ref (cannot start with '-'): %s" % ref}
 
-        git_args = ["diff"]
+        git_args = ["diff", "--no-ext-diff", "--no-textconv"]
         if staged:
             git_args.append("--staged")
         if stat:
@@ -4151,6 +4143,8 @@ def _validate_fetch_url(url: str) -> str:
     if not host:
         raise ValueError("URL must include a hostname")
     port = parsed.port or 443
+    if port != 443:
+        raise ValueError("only port 443 is allowed for fetch_url (got %d)" % port)
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError as exc:
@@ -4215,6 +4209,8 @@ def _fetch_url_ssl_stores() -> List[Tuple[str, "ssl.SSLContext"]]:
 
 def _remember_fetch_url_store(label: str, context: "ssl.SSLContext") -> None:
     """Keep the store that verified, so later fetches do not retry dead ones."""
+    if label == "insecure":
+        return
     global _ssl_store_cache
     with _ssl_context_lock:
         _ssl_store_cache = (label, context)
@@ -4311,7 +4307,8 @@ def _tool_fetch_url(args: Dict[str, Any]) -> Dict[str, Any]:
                     tls_error = reason
                     continue
                 raise
-            _remember_fetch_url_store(store_label, context)
+            if store_label != "insecure":
+                _remember_fetch_url_store(store_label, context)
             break
 
         if attempt is None:
@@ -5252,10 +5249,11 @@ def call_tool(name: str, args: Any = None) -> Any:
         actor = "mcp"
     try:
         # A paused node refuses everything, except reading its own settings and
-        # lifting the pause: otherwise pausing from the cabinet would leave no
-        # way back but a walk to the machine.
+        # lifting the pause by an operator (web/cli/tui), never by the model (mcp).
         if control.paused() and not (
-                name == "node_control" and control_action in ("status", "resume")):
+                name == "node_control"
+                and (control_action == "status"
+                     or (control_action == "resume" and actor in ("web", "cli", "tui")))):
             result: Any = {
                 "error": "node_paused: commands are paused by the operator; "
                          "resume them from the tray"

@@ -1068,7 +1068,7 @@ def test_the_windows_tasks_start_windowless():
     # the launcher's location - so one file serves both tasks and a payload that
     # moves. The usage examples in the header comment are not code, so this checks
     # the assignment itself.
-    assert 'scriptPath = payload & "\\" & WScript.Arguments(0)' in text
+    assert ('scriptPath = payload & "\\" & normScript' in text)
     assert "GetParentFolderName" in text
 
     installer = (REPO / "install.ps1").read_text(encoding="utf-8-sig")
