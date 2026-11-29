@@ -67,6 +67,8 @@ def test_execute_desktop_input_sends_expected_events_on_windows(monkeypatch):
 
     sent_batches: list[int] = []
 
+    cursor_moves: list[tuple[int, int]] = []
+
     class _FakeUser32:
         def SetProcessDpiAwarenessContext(self, _ctx):
             return 1
@@ -74,18 +76,23 @@ def test_execute_desktop_input_sends_expected_events_on_windows(monkeypatch):
         def GetSystemMetrics(self, idx: int) -> int:
             return {76: 0, 77: 0, 78: 1920, 79: 1080}.get(idx, 0)
 
+        def SetCursorPos(self, x: int, y: int) -> int:
+            cursor_moves.append((x, y))
+            return 1
+
         def SendInput(self, count: int, _arr, _size: int) -> int:
             sent_batches.append(count)
             return count
 
     fake = _FakeUser32()
     res_click = desktop_input.execute_desktop_input(
-        {"action": "click", "x": 100, "y": 200, "button": "left", "count": 2},
+        {"action": "click", "x": -960, "y": 540, "button": "left", "count": 2},
         user32=fake,
     )
     assert res_click["ok"] is True
     assert res_click["count"] == 2
-    assert sent_batches[-1] == 5  # move + 2*(down+up)
+    assert cursor_moves[-1] == (-960, 540)
+    assert sent_batches[-1] == 4  # 2*(down+up)
 
     res_type = desktop_input.execute_desktop_input({"action": "type_text", "text": "你好A"}, user32=fake)
     assert res_type == {"ok": True, "action": "type_text", "chars": 3}
@@ -113,3 +120,31 @@ def test_mesh_server_name_overrides_server_info_name(monkeypatch):
     )
     assert status == 200
     assert resp["result"]["serverInfo"]["name"] == "remote_harness_mcp_dev"
+def test_desktop_input_respects_disable_env(monkeypatch):
+    monkeypatch.setenv("MESH_ENABLE_DESKTOP_INPUT", "0")
+    res = desktop_input.execute_desktop_input({"action": "get_cursor"})
+    assert "error" in res
+    assert "MESH_ENABLE_DESKTOP_INPUT=0" in res["error"]
+
+
+def test_type_text_sends_vk_return_for_newlines_on_windows():
+    if os.name != "nt":
+        return
+
+    sent_batches: list[int] = []
+
+    class _FakeUser32:
+        def SetProcessDpiAwarenessContext(self, _ctx):
+            return 1
+
+        def GetSystemMetrics(self, idx: int) -> int:
+            return {76: 0, 77: 0, 78: 1920, 79: 1080}.get(idx, 0)
+
+        def SendInput(self, count: int, _arr, _size: int) -> int:
+            sent_batches.append(count)
+            return count
+
+    res = desktop_input.execute_desktop_input({"action": "type_text", "text": "ab\nc\r\nd"}, user32=_FakeUser32())
+    assert res["ok"] is True
+    # 4 chars (8 events) + 2 newlines (4 VK_RETURN events) = 12 events
+    assert sent_batches[-1] == 12
