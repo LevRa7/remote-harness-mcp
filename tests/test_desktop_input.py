@@ -148,3 +148,52 @@ def test_type_text_sends_vk_return_for_newlines_on_windows():
     assert res["ok"] is True
     # 4 chars (8 events) + 2 newlines (4 VK_RETURN events) = 12 events
     assert sent_batches[-1] == 12
+def test_execute_desktop_input_blocks_session_0_on_windows(monkeypatch):
+    if os.name != "nt":
+        return
+    monkeypatch.setenv("SESSIONNAME", "Services")
+    res = desktop_input.execute_desktop_input({"action": "get_cursor"})
+    assert res["available"] is False
+    assert res["session"] == "Services"
+    assert "session 0" in res["error"].lower()
+
+
+def test_execute_desktop_input_drag_and_scroll_on_windows():
+    if os.name != "nt":
+        return
+
+    cursor_moves: list[tuple[int, int]] = []
+    sent_batches: list[int] = []
+
+    class _FakeUser32:
+        def SetProcessDpiAwarenessContext(self, _ctx):
+            return 1
+
+        def GetSystemMetrics(self, idx: int) -> int:
+            return {76: -1920, 77: 0, 78: 5760, 79: 2160}.get(idx, 0)
+
+        def SetCursorPos(self, x: int, y: int) -> int:
+            cursor_moves.append((x, y))
+            return 1
+
+        def SendInput(self, count: int, _arr, _size: int) -> int:
+            sent_batches.append(count)
+            return count
+
+    fake = _FakeUser32()
+
+    res_drag = desktop_input.execute_desktop_input(
+        {"action": "drag", "x": 100, "y": 200, "to_x": 500, "to_y": 600, "button": "left"},
+        user32=fake,
+    )
+    assert res_drag == {"ok": True, "action": "drag", "x": 100, "y": 200, "to_x": 500, "to_y": 600, "button": "left"}
+    assert cursor_moves == [(100, 200), (500, 600)]
+    assert sent_batches[-2:] == [1, 1]
+
+    res_scroll = desktop_input.execute_desktop_input(
+        {"action": "scroll", "x": 300, "y": 400, "delta_y": -3, "delta_x": 2},
+        user32=fake,
+    )
+    assert res_scroll == {"ok": True, "action": "scroll", "delta_y": -3, "delta_x": 2}
+    assert cursor_moves[-1] == (300, 400)
+    assert sent_batches[-1] == 2
