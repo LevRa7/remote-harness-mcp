@@ -227,3 +227,86 @@ def test_execute_desktop_input_drag_and_scroll_on_windows():
     assert res_scroll == {"ok": True, "action": "scroll", "delta_y": -3, "delta_x": 2}
     assert cursor_moves[-1] == (300, 400)
     assert sent_batches[-1] == 2
+
+
+def test_desktop_input_wait_and_sequence(monkeypatch):
+    sleeps: list[float] = []
+    monkeypatch.setattr(desktop_input.time, "sleep", lambda s: sleeps.append(s))
+
+    res_wait = desktop_input.execute_desktop_input({"action": "wait", "ms": 250})
+    assert res_wait == {"ok": True, "action": "wait", "ms": 250}
+    assert sleeps == [0.25]
+
+    class _DummyUser32:
+        def GetSystemMetrics(self, idx: int) -> int:
+            return {76: 0, 77: 0, 78: 1920, 79: 1080}.get(idx, 0)
+
+        def SetCursorPos(self, x: int, y: int) -> int:
+            return 1
+
+    res_seq = desktop_input.execute_desktop_input(
+        {
+            "action": "sequence",
+            "steps": [
+                {"action": "move", "x": 100, "y": 200},
+                {"action": "wait", "ms": 100},
+                {"action": "move", "x": 300, "y": 400},
+            ],
+        },
+        user32=_DummyUser32(),
+    )
+    assert res_seq["ok"] is True
+    assert res_seq["completed"] == 3
+    assert len(res_seq["results"]) == 3
+
+    # Nested sequence is rejected
+    res_nested = desktop_input.execute_desktop_input(
+        {"action": "sequence", "steps": [{"action": "sequence", "steps": [{"action": "wait", "ms": 10}]}]},
+        user32=_DummyUser32(),
+    )
+    assert res_nested["ok"] is False
+    assert "nested" in res_nested["error"].lower()
+
+
+def test_desktop_input_get_tree_parses_uia_json(monkeypatch):
+    class _FakeProc:
+        returncode = 0
+        stdout = b'{"ok": true, "window": "YouTube - Microsoft Edge", "count": 1, "items": [{"t": "Edit", "n": "Search", "x": 1150, "y": 160, "w": 600, "h": 40}]}'
+        stderr = b""
+
+    monkeypatch.setattr(desktop_input.subprocess, "run", lambda *a, **kw: _FakeProc())
+    res = desktop_input.execute_desktop_input({"action": "get_tree", "window": "Edge", "query": "Search"}, user32=object())
+    assert res["ok"] is True
+    assert res["window"] == "YouTube - Microsoft Edge"
+    assert res["count"] == 1
+    assert res["items"][0]["x"] == 1150
+
+
+def test_screen_capture_jpeg_and_max_side(monkeypatch, tmp_path):
+    try:
+        from PIL import Image
+        import io
+    except ImportError:
+        return
+
+    img = Image.new("RGB", (2000, 1000), color=(30, 60, 90))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    class _FakeBackend:
+        scenario = "windows"
+        def screenshot_png(self):
+            return png_bytes
+
+    monkeypatch.setattr(mcp_tools.platforms, "backend", lambda: _FakeBackend())
+    monkeypatch.setattr(mcp_tools, "_read_only_active", lambda: False)
+    monkeypatch.setattr(mcp_tools, "_WRITE_ROOTS", None)
+
+    out_path = str(tmp_path / "shot.jpg")
+    res = mcp_tools.call_tool("screen_capture", {"path": out_path, "format": "jpeg", "max_side": 1000, "quality": 70})
+    assert res["ok"] is True
+    assert res["mime"] == "image/jpeg"
+    assert res["width"] == 1000
+    assert res["height"] == 500
+    assert res["bytes"] < len(png_bytes)

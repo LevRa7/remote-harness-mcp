@@ -1627,7 +1627,50 @@ def _tool_screen_capture(args: Dict[str, Any]) -> Dict[str, Any]:
     if not data:
         return _no_screen_answer(backend)
 
+    fmt = str(args.get("format") or "png").strip().lower()
+    if fmt == "jpg":
+        fmt = "jpeg"
+    if fmt not in ("png", "jpeg"):
+        fmt = "png"
+    max_side_raw = args.get("max_side")
+    max_side = 0
+    if max_side_raw is not None:
+        try:
+            max_side = max(0, int(max_side_raw))
+        except (TypeError, ValueError):
+            max_side = 0
+    try:
+        quality = max(30, min(95, int(args.get("quality") or 75)))
+    except (TypeError, ValueError):
+        quality = 75
+
+    mime = "image/png"
+    width = height = 0
+    # Optional resize and/or JPEG transcode when Pillow is available (zero mandatory deps).
+    if fmt == "jpeg" or max_side > 0:
+        try:
+            import io as _io
+            from PIL import Image as _PILImage
+
+            with _PILImage.open(_io.BytesIO(data)) as img:
+                if max_side > 0 and max(img.width, img.height) > max_side:
+                    img.thumbnail((max_side, max_side), _PILImage.Resampling.LANCZOS)
+                width, height = img.width, img.height
+                buf = _io.BytesIO()
+                if fmt == "jpeg":
+                    img.convert("RGB").save(buf, format="JPEG", quality=quality, optimize=True)
+                    mime = "image/jpeg"
+                else:
+                    img.save(buf, format="PNG", optimize=True)
+                    mime = "image/png"
+                data = buf.getvalue()
+        except Exception:
+            fmt = "png"
+            mime = "image/png"
+
     target = _screen_capture_path(args)
+    if fmt == "jpeg" and not args.get("path") and target.lower().endswith(".png"):
+        target = target[:-4] + ".jpg"
     guard = _write_guard(target)
     if guard:
         return {"error": guard}
@@ -1639,28 +1682,30 @@ def _tool_screen_capture(args: Dict[str, Any]) -> Dict[str, Any]:
     except Exception as exc:
         return {"error": "cannot save the screenshot to %s: %s" % (target, exc)}
 
-    # Width/height come from the PNG's own IHDR, so the answer describes the file
-    # that was actually written instead of the screen size the capture intended.
-    width = height = 0
-    try:
-        import struct
+    # Width/height come from the PNG's own IHDR when not already read via Pillow.
+    if width == 0 or height == 0:
+        try:
+            import struct
 
-        if data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR":
-            width, height = struct.unpack(">II", data[16:24])
-    except Exception:
-        pass
+            if data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR":
+                width, height = struct.unpack(">II", data[16:24])
+        except Exception:
+            pass
 
-    return {
+    out: Dict[str, Any] = {
         "ok": True,
         "path": target,
         "bytes": len(data),
         "width": width,
         "height": height,
-        "mime": "image/png",
+        "mime": mime,
         "scenario": backend.scenario,
         "hint": ("share_file(path=...) publishes it as a link; the file also exists on "
                  "the host for the operator to open"),
     }
+    if _parse_bool(args.get("upload_gdrive")) and _gdrive_transfer is not None:
+        out["gdrive"] = _gdrive_transfer.share_gdrive(action="upload", path=target)
+    return out
 
 
 def _tool_desktop_input(args: Dict[str, Any]) -> Dict[str, Any]:
@@ -4551,18 +4596,29 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "screen_capture",
         "title": "Screen Capture",
-        "description": "Save desktop PNG screenshot on host.",
-        "inputSchema": _schema({"path": {"type": "string"}}),
+        "description": "Save desktop screenshot on host (PNG or downscaled JPEG, optional Google Drive upload).",
+        "inputSchema": _schema(
+            {
+                "path": {"type": "string"},
+                "format": {"type": "string", "enum": ["png", "jpeg"]},
+                "max_side": {"type": "integer"},
+                "quality": {"type": "integer"},
+                "upload_gdrive": {"type": "boolean"},
+            }
+        ),
     },
     {
         "name": "desktop_input",
         "title": "Desktop Input",
-        "description": "Simulate mouse clicks, drag, scroll, and keyboard input on Windows desktop.",
+        "description": "Inspect Windows UI tree (get_tree), batch steps (sequence), and simulate mouse/keyboard input on Windows desktop.",
         "inputSchema": _schema(
             {
                 "action": {
                     "type": "string",
-                    "enum": ["get_cursor", "move", "click", "drag", "scroll", "type_text", "key_press"],
+                    "enum": [
+                        "get_cursor", "get_tree", "move", "click", "drag",
+                        "scroll", "type_text", "key_press", "wait", "sequence",
+                    ],
                 },
                 "x": {"type": "integer"},
                 "y": {"type": "integer"},
@@ -4575,6 +4631,11 @@ TOOLS: List[Dict[str, Any]] = [
                 "text": {"type": "string"},
                 "key": {"type": "string"},
                 "keys": {"type": "array", "items": {"type": "string"}},
+                "ms": {"type": "integer"},
+                "window": {"type": "string"},
+                "query": {"type": "string"},
+                "max_items": {"type": "integer"},
+                "steps": {"type": "array", "items": {"type": "object"}},
             },
             ["action"],
         ),
