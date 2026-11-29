@@ -203,6 +203,15 @@ SSID и оба адреса замазаны, остальное пришло и
 
 ---
 
+## 🆕 Что нового в v0.7.5
+
+- **Нативное управление рабочим столом Windows (`desktop_input`)**: автоматизация мыши и клавиатуры без внешних зависимостей (`get_cursor`, `move`, `click`, `drag`, `scroll`, Unicode-ввод `type_text` независимо от раскладки, `key_press`), быстрое **UI-дерево Windows UI Automation (`get_tree`)** (~600 мс, JSON кликабельных элементов с координатами без скриншотов) и **батчинг `sequence`/`wait`** (до 25 шагов за один вызов). Блокируется в `MESH_READ_ONLY`, `--no-shell`, `--folder`, `sandbox`, Session 0 и при `MESH_ENABLE_DESKTOP_INPUT=0`; автоматически скрыт на не-Windows узлах.
+- **Быстрый режим `screen_capture`**: опциональные параметры `format="jpeg"`, `max_side`, `quality` и `upload_gdrive=True` сжимают ~2.5 МБ PNG до ~120 КБ JPEG и при необходимости сразу возвращают `file_id` в Google Drive за один вызов.
+- **Standalone и OAuth**: переменная `MESH_SERVER_NAME` для переопределения `serverInfo.name` и документация по `MESH_OAUTH_TOKEN_TTL` для длинных сессий Gemini.
+- **Укрепление безопасности и очистка репозитория**: усиленные ACL для `-AdminService` на Windows, allowlist в `run-hidden.vbs`, защита от Zip Slip в `Launcher.cs`, непривилегированный Docker (`cap_drop: [ALL]`), OIDC PKCE/nonce и удаление устаревшего legacy-стека. Подробнее — в [docs/releases/v0.7.5.md](docs/releases/v0.7.5.md).
+
+---
+
 ## 🛠️ Что Gemini может делать на вашей машине (MCP-инструменты)
 
 **38 инструментов на узле (`ALL_TOOLS`), 40 через шлюз.** Все они выполняются на вашей машине под вашей учётной записью — шлюз только передаёт вызовы. Два лишних в режиме с мостом — подтверждаемые двойники `system_change` (установка/удаление) и `system_write` (запись в системный путь): на standalone-узле их нет. Для экономии контекста LLM `tools/list` поддерживает профили через `MESH_TOOLSETS` (`all`, `core`, `git`, `web`, `device`, `admin`) и автопрофиль по платформе (на настольных узлах без Android инструменты `device_capture` и `device_messages` скрыты по умолчанию — а на не-Windows также скрыт `desktop_input` — отдаётся 36 инструментов на Windows и 35 на Linux/macOS, если не задано `MESH_DEVICE=1` или `MESH_TOOLSETS=all`).
@@ -608,10 +617,10 @@ https://<имя-вашего-узла>.<ваш-tailnet>.ts.net/sse?token=<ваш
 где не хочется ничего клонировать:
 
 ```powershell
-.\RemoteHarnessMCP-Setup-0.7.4.exe            # открыть визуальный установщик
-.\RemoteHarnessMCP-Setup-0.7.4.exe -Lang ru   # начать на русском
-.\RemoteHarnessMCP-Setup-0.7.4.exe -SelfTest  # самопроверка без окна, печатает JSON
-.\RemoteHarnessMCP-Setup-0.7.4.exe --version  # показать версию
+.\RemoteHarnessMCP-Setup-0.7.5.exe            # открыть визуальный установщик
+.\RemoteHarnessMCP-Setup-0.7.5.exe -Lang ru   # начать на русском
+.\RemoteHarnessMCP-Setup-0.7.5.exe -SelfTest  # самопроверка без окна, печатает JSON
+.\RemoteHarnessMCP-Setup-0.7.5.exe --version  # показать версию
 ```
 
 Внутри него лежат мастер, `install.ps1`, `core/` и `install.sh`; он распаковывает их в
