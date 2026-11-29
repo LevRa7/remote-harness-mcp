@@ -70,6 +70,7 @@ def test_tools_surface_contains_all_tools():
         # Desktop capture: the tool that answers "what is on my screen?" and the
         # reason the platform layer grew screenshot support.
         "screen_capture",
+        "desktop_input",
         "get_orchestration_skill",
         "list_dir",
         "bash_exec",
