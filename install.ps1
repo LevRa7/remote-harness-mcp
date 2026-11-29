@@ -1280,6 +1280,7 @@ if (-not $ScriptDir -or -not (Test-Path "$ScriptDir\core\agent.py")) {
         "core/__init__.py",
         "core/agent.py",
         "core/control.py",
+        "core/desktop_input.py",
         "core/device.py",
         "core/domain.py",
         "core/goal.py",
