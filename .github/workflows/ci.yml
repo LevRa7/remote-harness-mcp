@@ -51,13 +51,12 @@ jobs:
       - name: Install test dependencies
         run: |
           python -m pip install --upgrade pip
-          # What the suite imports directly: pydantic for core/schemas.py and
-          # core/code_cache.py, uvicorn and starlette for the gateway tests and for
-          # rhm_mcp_server, websockets for the agent, requests and httpx for the
-          # MCP helper tests, mcp for rhm_mcp_server. Every one of these comes from
-          # PyPI, and the first CI run proved that a missing one is not a skip but
-          # a collection error.
-          python -m pip install pytest pytest-asyncio pydantic uvicorn starlette websockets requests httpx mcp
+          # What the suite imports directly: uvicorn and starlette for the
+          # gateway tests and for rhm_mcp_server, websockets for the agent,
+          # requests and httpx for the MCP helper tests, mcp for rhm_mcp_server.
+          # Every one of these comes from PyPI, and the first CI run proved that
+          # a missing one is not a skip but a collection error.
+          python -m pip install pytest pytest-asyncio uvicorn starlette websockets requests httpx mcp
           # The console menu renders the endpoint as a QR code through the
           # optional qrcode extra (requirements-menu.txt). Without it the menu
           # degrades to "[QR unavailable]" - and the two QR tests were failing on
@@ -66,16 +65,6 @@ jobs:
           python -m pip install -r requirements-menu.txt
           # pywin32 is needed by the MCP SDK on Windows only.
           python -m pip install pywin32 || true
-          # Google's SDK is optional by design - the tests that need it call
-          # pytest.importorskip, "so a private SDK is a skip, never a collection
-          # ERROR". It is installed on the Windows runner, where those tests pass,
-          # and deliberately NOT on the Linux runners: there the SDK's harness asks
-          # for a writable /root/agy-gdrive-runner, which a runner does not have, so
-          # installing it turns a documented skip into three PermissionError
-          # failures. That is an environment limit, not a defect in this project.
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            python -m pip install google-antigravity || true
-          fi
         shell: bash
 
       - name: Updater and version gate

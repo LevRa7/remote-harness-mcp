@@ -34,14 +34,6 @@ def page_size() -> int:
         return DEFAULT_PAGE_SIZE
 
 
-def clock_ticks() -> int:
-    """``USER_HZ`` - the unit of ``utime``/``stime`` in ``/proc/<pid>/stat``."""
-    try:
-        return int(os.sysconf("SC_CLK_TCK"))
-    except (AttributeError, ValueError, OSError):
-        return 100
-
-
 def parse_meminfo(text: str) -> Dict[str, float]:
     """``/proc/meminfo`` as ``{key: kB}`` (the unit the file always uses)."""
     values: Dict[str, float] = {}
@@ -286,6 +278,6 @@ class ProcFS(object):
 
 
 __all__ = [
-    "DEFAULT_PAGE_SIZE", "ProcFS", "clock_ticks", "page_size", "parse_cpu_line",
+    "DEFAULT_PAGE_SIZE", "ProcFS", "page_size", "parse_cpu_line",
     "parse_meminfo", "parse_stat",
 ]

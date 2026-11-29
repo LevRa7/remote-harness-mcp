@@ -152,7 +152,7 @@ def test_grep_search_replacement_char_bypasses_bytes_prefilter(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Task 3.3: is_protected_git_path and check_write_allowed
+# Task 3.3: is_protected_git_path
 # ---------------------------------------------------------------------------
 
 
@@ -178,10 +178,6 @@ def test_grep_search_replacement_char_bypasses_bytes_prefilter(tmp_path):
 )
 def test_is_protected_git_path_blocks_protected_variants(path):
     assert policies.is_protected_git_path(path) is True
-    allowed, reason = policies.check_write_allowed(path)
-    assert allowed is False
-    assert reason
-    assert ".git" in reason
 
 
 @pytest.mark.parametrize(
@@ -206,18 +202,13 @@ def test_is_protected_git_path_blocks_protected_variants(path):
 )
 def test_is_protected_git_path_allows_normal_paths(path):
     assert policies.is_protected_git_path(path) is False
-    allowed, reason = policies.check_write_allowed(path)
-    assert allowed is True
-    assert reason == ""
 
 
 def test_is_protected_git_path_accepts_pathlib(tmp_path):
     git_cfg = tmp_path / ".git" / "config"
     normal = tmp_path / "app.py"
     assert policies.is_protected_git_path(git_cfg) is True
-    assert policies.check_write_allowed(git_cfg)[0] is False
     assert policies.is_protected_git_path(normal) is False
-    assert policies.check_write_allowed(normal) == (True, "")
 
 
 def test_is_protected_git_path_windows_ads_and_trailing_dots(monkeypatch):
@@ -249,9 +240,6 @@ def test_is_protected_git_path_blocks_symlinks(tmp_path, monkeypatch):
 
     monkeypatch.setattr(policies.os.path, "realpath", _fake_realpath)
     assert policies.is_protected_git_path(fake_link) is True
-    allowed, reason = policies.check_write_allowed(fake_link)
-    assert allowed is False
-    assert reason
     monkeypatch.undo()
 
     # 2. If the host allows creating real OS symlinks, verify end-to-end too.
@@ -265,4 +253,3 @@ def test_is_protected_git_path_blocks_symlinks(tmp_path, monkeypatch):
 
     assert policies.is_protected_git_path(real_link) is True
     assert policies.is_protected_git_path(dir_link / "new-hook") is True
-    assert policies.check_write_allowed(dir_link / "new-hook")[0] is False

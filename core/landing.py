@@ -45,13 +45,6 @@ def is_browser(headers) -> bool:
     return "text/html" in accept and "mozilla" in user_agent
 
 
-def _clipboard_button(target: str, label: str) -> str:
-    return (
-        '<button type="button" onclick="copyText(\'%s\')">%s</button>'
-        % (target, html.escape(label))
-    )
-
-
 def render_landing(public_base: str, token: str, user: str = "") -> str:
     """Return the connection card as a standalone HTML document.
 

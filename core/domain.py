@@ -53,22 +53,12 @@ from core import paths
 #: and standalone/Funnel mode needs no public domain at all.
 DEFAULT_PUBLIC_BASE_URL = ""
 
-#: Neutral placeholder for *display* in an unconfigured deployment. It is not a
-#: usable address and is never used to build a URL that a caller is expected to
-#: reach - only tools that generate human-readable facts fall back to it, exactly
-#: as they did before the domain moved here.
-PLACEHOLDER_PUBLIC_BASE_URL = "https://<your-domain>"
-
 #: ``KEY=VALUE`` keys understood in the environment and in the domain file.
 _ENV_KEYS = ("MESH_PUBLIC_URL", "AGY_PUBLIC_BASE_URL")
 
 #: Environment variables: the domain file location, and the legacy node host.
 _DOMAIN_FILE_ENV = "MESH_DOMAIN_FILE"
 _LEGACY_HOST_ENV = "MESH_GATEWAY"
-
-#: Directory names live in :mod:`core.paths`, which also keeps the pre-rename
-#: directory readable so an upgraded node keeps its ``domain.env``.
-_CONFIG_DIR_NAME = paths.APP_NAME
 
 _LOCK = threading.RLock()
 _INJECTED: Optional[str] = None
@@ -271,8 +261,7 @@ def is_explicit() -> bool:
     """True when the domain was configured (by injection, environment or file).
 
     Tools that must not assume a deployment - the ones that print neutral facts -
-    use this to decide between the configured domain and
-    :data:`PLACEHOLDER_PUBLIC_BASE_URL`.
+    use this to check whether a domain was explicitly configured.
     """
     return source() != "default"
 

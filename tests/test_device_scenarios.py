@@ -330,7 +330,6 @@ def fake_platform(monkeypatch):
     def install(case, adapter=None, responses=None, tools=None, clear=True):
         monkeypatch.setattr(device, "scenario", lambda: case)
         monkeypatch.setattr(device, "_IS_WINDOWS", case == "windows")
-        monkeypatch.setattr(device, "_IS_DARWIN", case == "darwin")
         monkeypatch.setattr(device, "_termux_adapter", lambda: adapter)
         installed = set(FAKE_TOOLS[case] if tools is None else tools)
         monkeypatch.setattr(
@@ -1112,7 +1111,6 @@ def _replay_phone(monkeypatch):
     """
     monkeypatch.setattr(device, "scenario", lambda: "termux")
     monkeypatch.setattr(device, "_IS_WINDOWS", False)
-    monkeypatch.setattr(device, "_IS_DARWIN", False)
     # The local fallback is what runs when core/termux.py cannot serve; that
     # module has its own tests. The replay therefore exercises the code that has
     # no adapter to lean on.

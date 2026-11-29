@@ -4,6 +4,7 @@ webhook_secret.txt
 *.jsonl
 live_logs/
 scratch_*
+_scratch/
 __pycache__/
 *.pyc
 .pytest_cache/
