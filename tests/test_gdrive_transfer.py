@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-import os
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -87,8 +87,73 @@ def test_device_flow_returns_auth_required_and_reuses_pending(tmp_path):
     assert first["user_code"] == "ABCD-EFGH"
     assert first["verification_url"] == "https://www.google.com/device"
     assert second["user_code"] == "ABCD-EFGH"
-    # Second call reuses the active pending flow instead of requesting a new code
     assert m_post.call_count == 1
+
+
+def test_delete_action_deletes_single_and_multiple_ids():
+    calls = []
+
+    def fake_req(method, url, token, **kwargs):
+        calls.append((method, url))
+        return 204, {}, {}
+
+    with mock.patch.object(gt._AUTH_MANAGER, "get_access_token_or_auth_prompt", return_value=("tok", None)), \
+         mock.patch.object(gt, "_http_json_request", side_effect=fake_req):
+        res = mcp_tools.call_tool("share_gdrive", {"action": "delete", "file_id": "id_1", "file_ids": ["id_2", "id_1"]})
+
+    assert res["status"] == "ok"
+    assert res["deleted"] == ["id_1", "id_2"]
+    assert res["deleted_count"] == 2
+    assert len(calls) == 2
+    assert all(m == "DELETE" for m, _ in calls)
+
+
+def test_batch_directory_zip_chunks_for_subagents(tmp_path):
+    photos = tmp_path / "photos"
+    photos.mkdir()
+    for i in range(5):
+        (photos / f"img_{i}.jpg").write_bytes(b"FAKEJPEG" * 10)
+    (photos / "ignore.txt").write_text("skip me", encoding="utf-8")
+
+    captured_zips = []
+
+    def fake_upload(token, zip_path, folder_id, upload_name=None, keep=False):
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            names = sorted(zf.namelist())
+        captured_zips.append((upload_name, keep, names))
+        idx = len(captured_zips)
+        return {
+            "id": f"batch_id_{idx}",
+            "name": upload_name,
+            "size": str(zip_path.stat().st_size),
+            "webViewLink": f"https://drive.google.com/file/d/batch_id_{idx}/view",
+        }
+
+    with mock.patch.object(gt._AUTH_MANAGER, "get_access_token_or_auth_prompt", return_value=("tok", None)), \
+         mock.patch.object(gt, "_maybe_schedule_auto_cleanup"), \
+         mock.patch.object(gt, "_get_or_create_transfer_folder", return_value="folder_1"), \
+         mock.patch.object(gt, "_upload_file_to_drive", side_effect=fake_upload):
+        res = mcp_tools.call_tool(
+            "share_gdrive",
+            {"path": str(photos), "glob_pattern": "*.jpg", "chunks": 2},
+        )
+
+    assert res["status"] == "ok"
+    assert res["ephemeral"] is True
+    assert res["total_files"] == 5
+    assert res["batch_count"] == 2
+    assert res["file_ids"] == ["batch_id_1", "batch_id_2"]
+    assert "cleanup_hint" in res
+    all_packed = sorted(n for _, _, names in captured_zips for n in names)
+    assert all_packed == [f"img_{i}.jpg" for i in range(5)]
+    assert all(keep is False for _, keep, _ in captured_zips)
+
+
+def test_build_file_metadata_marks_ephemeral_flag():
+    ephemeral_meta = json.loads(gt._build_file_metadata("a.jpg", "f1", keep=False).decode("utf-8"))
+    kept_meta = json.loads(gt._build_file_metadata("a.jpg", "f1", keep=True).decode("utf-8"))
+    assert ephemeral_meta["appProperties"]["rhm_ephemeral"] == "1"
+    assert kept_meta["appProperties"]["rhm_ephemeral"] == "0"
 
 
 def test_share_gdrive_registered_in_mcp_surface():

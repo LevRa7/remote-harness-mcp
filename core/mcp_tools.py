@@ -3903,8 +3903,16 @@ def _tool_share_gdrive(args: Dict[str, Any]) -> Dict[str, Any]:
         return {"error": "Google Drive transfer is unavailable on this node: core/gdrive_transfer.py is missing."}
     return _gdrive_transfer.share_gdrive(
         file_path=args.get("path"),
+        paths=args.get("paths"),
         folder_name=args.get("folder_name") or _gdrive_transfer.TRANSFER_FOLDER_NAME,
         action=args.get("action") or "upload",
+        file_id=args.get("file_id"),
+        file_ids=args.get("file_ids"),
+        keep=bool(args.get("keep", False)),
+        pack_zip=bool(args.get("pack_zip", False)),
+        chunks=int(args.get("chunks", 1) or 1),
+        glob_pattern=args.get("glob_pattern") or "*",
+        archive_name=args.get("archive_name"),
         max_age_hours=float(args.get("max_age_hours", 24.0)),
     )
 
@@ -4945,18 +4953,28 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "share_gdrive",
-        "title": "Share File via Google Drive",
+        "title": "Share File(s) via Google Drive",
         "description": (
-            "Upload one local file to the user's Google Drive (_remote_harness_transfer) "
-            "via OAuth 2.0 Device Flow (drive.file scope) and return file_id. "
-            "If status='auth_required', show verification_url and user_code to the user, "
-            "wait for approval, then retry. Supports action='upload'|'cleanup'|'logout'."
+            "Upload one local file, a list of files (paths), or a directory to the user's Google Drive "
+            "(_remote_harness_transfer) via OAuth 2.0 Device Flow (drive.file scope) and return file_id(s). "
+            "Use paths/directory + chunks=N to pack large file sets into N zip batches for parallel subagents. "
+            "Unless keep=true, uploads are ephemeral: call action='delete' with file_id/file_ids right after "
+            "downloading into your sandbox. If status='auth_required', show verification_url and user_code, "
+            "wait for approval, then retry."
         ),
         "inputSchema": _schema(
             {
                 "path": {"type": "string"},
+                "paths": {"type": "array", "items": {"type": "string"}},
                 "folder_name": {"type": "string"},
-                "action": {"type": "string", "enum": ["upload", "cleanup", "logout"]},
+                "action": {"type": "string", "enum": ["upload", "delete", "cleanup", "logout"]},
+                "file_id": {"type": "string"},
+                "file_ids": {"type": "array", "items": {"type": "string"}},
+                "keep": {"type": "boolean"},
+                "pack_zip": {"type": "boolean"},
+                "chunks": {"type": "integer"},
+                "glob_pattern": {"type": "string"},
+                "archive_name": {"type": "string"},
                 "max_age_hours": {"type": "number"},
             },
             [],

@@ -8,6 +8,9 @@ non-sensitive ``https://www.googleapis.com/auth/drive.file`` scope:
   (e.g. ``C:\\Users\\<user>\\.config\\remote-harness-mcp\\gdrive_token.json`` on
   Windows, ``~/.config/remote-harness-mcp/gdrive_token.json`` on POSIX) — never
   inside the project repository.
+- Supports single-file uploads, batch/directory ZIP chunking for parallel
+  subagents, immediate deletion (``action="delete"``), and background TTL
+  cleanup of ephemeral transfers (``keep=False`` by default).
 - Pure Python standard library (no pip dependencies required).
 """
 
@@ -17,15 +20,17 @@ import json
 import mimetypes
 import os
 import stat
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 try:
     from core import paths as _paths  # type: ignore
@@ -47,6 +52,17 @@ DRIVE_FILE_SCOPE = "https://www.googleapis.com/auth/drive.file"
 TRANSFER_FOLDER_NAME = "_remote_harness_transfer"
 MULTIPART_THRESHOLD_BYTES = 5 * 1024 * 1024  # 5 MiB
 RESUMABLE_CHUNK_BYTES = 4 * 1024 * 1024  # 4 MiB (must be a multiple of 256 KiB)
+MAX_BATCH_CHUNKS = 32
+AUTO_CLEANUP_INTERVAL_SEC = 1800  # Run opportunistic TTL cleanup at most once / 30 min
+AUTO_CLEANUP_MAX_AGE_HOURS = 2.0
+
+# Extensions already compressed — store without re-compressing for fast ZIP packing.
+_ALREADY_COMPRESSED_EXTS = frozenset({
+    ".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".avif",
+    ".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v",
+    ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".flac",
+    ".zip", ".gz", ".bz2", ".xz", ".7z", ".rar", ".zst", ".pdf",
+})
 
 # Public OAuth 2.0 client for "TVs and Limited Input devices" (non-sensitive
 # drive.file scope only). Per Google's Device Flow docs, installed/device
@@ -57,6 +73,9 @@ DEFAULT_CLIENT_ID = (
     "800657314988-up72ncpd1gq2gf1mf5pt5fm337sbuh5b.apps.googleusercontent.com"
 )
 DEFAULT_CLIENT_SECRET = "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"
+
+_LAST_AUTO_CLEANUP_AT = 0.0
+_AUTO_CLEANUP_LOCK = threading.Lock()
 
 
 class GDriveError(RuntimeError):
@@ -476,14 +495,26 @@ def _get_or_create_transfer_folder(access_token: str, folder_name: str = TRANSFE
     return str(created["id"])
 
 
+def _build_file_metadata(name: str, folder_id: str, keep: bool) -> bytes:
+    return json.dumps(
+        {
+            "name": name,
+            "parents": [folder_id],
+            "appProperties": {"rhm_ephemeral": "0" if keep else "1"},
+        }
+    ).encode("utf-8")
+
+
 def _upload_multipart(
     access_token: str,
     file_path: Path,
     mime_type: str,
     folder_id: str,
+    upload_name: Optional[str] = None,
+    keep: bool = False,
 ) -> Dict[str, Any]:
     boundary = f"rhm_{uuid.uuid4().hex}"
-    metadata = json.dumps({"name": file_path.name, "parents": [folder_id]}).encode("utf-8")
+    metadata = _build_file_metadata(upload_name or file_path.name, folder_id, keep=keep)
     file_bytes = file_path.read_bytes()
 
     body = (
@@ -513,9 +544,11 @@ def _upload_resumable(
     file_path: Path,
     mime_type: str,
     folder_id: str,
+    upload_name: Optional[str] = None,
+    keep: bool = False,
 ) -> Dict[str, Any]:
     total_size = file_path.stat().st_size
-    metadata = json.dumps({"name": file_path.name, "parents": [folder_id]}).encode("utf-8")
+    metadata = _build_file_metadata(upload_name or file_path.name, folder_id, keep=keep)
     init_url = f"{DRIVE_UPLOAD_URL}?uploadType=resumable&fields=id,name,size,mimeType,webViewLink"
 
     status, headers, data = _http_json_request(
@@ -567,44 +600,239 @@ def _upload_resumable(
     raise GDriveError("Resumable upload ended without final Drive metadata response.")
 
 
+def _upload_file_to_drive(
+    access_token: str,
+    file_path: Path,
+    folder_id: str,
+    upload_name: Optional[str] = None,
+    keep: bool = False,
+) -> Dict[str, Any]:
+    mime_type = mimetypes.guess_type(upload_name or file_path.name)[0] or "application/octet-stream"
+    size_bytes = file_path.stat().st_size
+    if size_bytes <= MULTIPART_THRESHOLD_BYTES:
+        return _upload_multipart(access_token, file_path, mime_type, folder_id, upload_name=upload_name, keep=keep)
+    return _upload_resumable(access_token, file_path, mime_type, folder_id, upload_name=upload_name, keep=keep)
+
+
+def _maybe_schedule_auto_cleanup(access_token: str, folder_name: str) -> None:
+    """Opportunistically delete stale ephemeral transfers in a background thread."""
+    global _LAST_AUTO_CLEANUP_AT
+    now = time.time()
+    with _AUTO_CLEANUP_LOCK:
+        if now - _LAST_AUTO_CLEANUP_AT < AUTO_CLEANUP_INTERVAL_SEC:
+            return
+        _LAST_AUTO_CLEANUP_AT = now
+
+    def _run() -> None:
+        try:
+            _cleanup_with_token(access_token, max_age_hours=AUTO_CLEANUP_MAX_AGE_HOURS, folder_name=folder_name)
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, daemon=True, name="rhm-gdrive-auto-cleanup").start()
+
+
+def _cleanup_with_token(
+    access_token: str,
+    max_age_hours: float,
+    folder_name: str,
+    ephemeral_only: bool = True,
+) -> List[Dict[str, str]]:
+    folder_id = _get_or_create_transfer_folder(access_token, folder_name=folder_name)
+    cutoff_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - max_age_hours * 3600))
+    query = f"'{folder_id}' in parents and trashed = false and createdTime < '{cutoff_iso}'"
+    if ephemeral_only:
+        query += " and appProperties has { key='rhm_ephemeral' and value='1' }"
+
+    params = urllib.parse.urlencode({"q": query, "fields": "files(id,name)", "pageSize": "100"})
+    status, _, data = _http_json_request("GET", f"{DRIVE_FILES_URL}?{params}", access_token)
+    if status != 200:
+        raise GDriveError(f"Failed to list old transfer files: {data}")
+
+    deleted: List[Dict[str, str]] = []
+    for item in data.get("files") or []:
+        del_status, _, _ = _http_json_request("DELETE", f"{DRIVE_FILES_URL}/{item['id']}", access_token)
+        if del_status in (200, 204):
+            deleted.append({"id": item["id"], "name": item["name"]})
+    return deleted
+
+
+# ---------------------------------------------------------------------------
+# Batch / directory ZIP helpers for large file sets & parallel subagents
+# ---------------------------------------------------------------------------
+def _collect_batch_files(
+    file_path: Optional[str],
+    paths: Optional[Iterable[str]],
+    glob_pattern: str = "*",
+) -> Tuple[List[Tuple[Path, str]], str]:
+    """Resolve input path(s) to a list of ``(absolute_path, archive_arcname)`` pairs."""
+    collected: List[Tuple[Path, str]] = []
+    seen: set[Path] = set()
+    stem = "transfer"
+
+    if paths:
+        for raw in paths:
+            p = Path(str(raw)).expanduser().resolve()
+            if not p.exists():
+                raise GDriveError(f"File not found: {p}")
+            if p.is_dir():
+                for child in sorted(p.rglob(glob_pattern)):
+                    if child.is_file() and child not in seen and not _is_inside_protected_config(child):
+                        seen.add(child)
+                        arc = str(Path(p.name) / child.relative_to(p)).replace("\\", "/")
+                        collected.append((child, arc))
+            elif p.is_file():
+                if _is_inside_protected_config(p):
+                    raise GDriveError("Refusing to upload files from the node configuration directory.")
+                if p not in seen:
+                    seen.add(p)
+                    collected.append((p, p.name))
+    elif file_path:
+        root = Path(str(file_path)).expanduser().resolve()
+        if not root.exists():
+            raise GDriveError(f"Path not found: {root}")
+        stem = root.stem or root.name or "transfer"
+        if root.is_dir():
+            for child in sorted(root.rglob(glob_pattern)):
+                if child.is_file() and child not in seen and not _is_inside_protected_config(child):
+                    seen.add(child)
+                    arc = str(child.relative_to(root)).replace("\\", "/")
+                    collected.append((child, arc))
+        elif root.is_file():
+            if _is_inside_protected_config(root):
+                raise GDriveError("Refusing to upload files from the node configuration directory.")
+            collected.append((root, root.name))
+
+    if not collected:
+        raise GDriveError("No matching regular files found to pack and upload.")
+    return collected, stem
+
+
+def _split_even_chunks(items: List[Tuple[Path, str]], chunks: int) -> List[List[Tuple[Path, str]]]:
+    n = max(1, min(int(chunks), MAX_BATCH_CHUNKS, len(items)))
+    buckets: List[List[Tuple[Path, str]]] = [[] for _ in range(n)]
+    for idx, item in enumerate(items):
+        buckets[idx % n].append(item)
+    return [b for b in buckets if b]
+
+
+def _build_temp_zip(files: List[Tuple[Path, str]], zip_path: Path) -> None:
+    used_names: Dict[str, int] = {}
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        for src, arcname in files:
+            safe_arc = arcname
+            if safe_arc in used_names:
+                used_names[safe_arc] += 1
+                p = Path(safe_arc)
+                safe_arc = str(p.with_name(f"{p.stem}_{used_names[safe_arc]}{p.suffix}")).replace("\\", "/")
+            else:
+                used_names[safe_arc] = 0
+            compress = (
+                zipfile.ZIP_STORED
+                if src.suffix.lower() in _ALREADY_COMPRESSED_EXTS
+                else zipfile.ZIP_DEFLATED
+            )
+            zf.write(src, arcname=safe_arc, compress_type=compress)
+
+
 # ---------------------------------------------------------------------------
 # Public MCP tool entrypoints
 # ---------------------------------------------------------------------------
+def delete_gdrive_files(
+    file_id: Optional[str] = None,
+    file_ids: Optional[Iterable[str]] = None,
+) -> Dict[str, Any]:
+    """Delete one or more Drive files created by this app immediately."""
+    targets: List[str] = []
+    if file_id and str(file_id).strip():
+        targets.append(str(file_id).strip())
+    if file_ids:
+        for fid in file_ids:
+            s = str(fid).strip()
+            if s and s not in targets:
+                targets.append(s)
+    if not targets:
+        return {"error": "file_id or file_ids is required for action='delete'"}
+
+    try:
+        access_token, auth_prompt = _AUTH_MANAGER.get_access_token_or_auth_prompt()
+        if auth_prompt is not None:
+            return auth_prompt
+        assert access_token is not None
+
+        deleted: List[str] = []
+        failed: List[Dict[str, Any]] = []
+        for fid in targets:
+            status, _, data = _http_json_request("DELETE", f"{DRIVE_FILES_URL}/{fid}", access_token)
+            if status in (200, 204, 404):
+                deleted.append(fid)
+            else:
+                failed.append({"file_id": fid, "status": status, "error": data})
+    except GDriveError as exc:
+        return {"error": str(exc)}
+
+    return {
+        "status": "ok" if not failed else "partial",
+        "deleted_count": len(deleted),
+        "deleted": deleted,
+        "failed": failed,
+    }
+
+
 def share_gdrive(
     file_path: Optional[str] = None,
+    paths: Optional[List[str]] = None,
     folder_name: str = TRANSFER_FOLDER_NAME,
     action: str = "upload",
+    file_id: Optional[str] = None,
+    file_ids: Optional[List[str]] = None,
+    keep: bool = False,
+    pack_zip: bool = False,
+    chunks: int = 1,
+    glob_pattern: str = "*",
+    archive_name: Optional[str] = None,
     max_age_hours: float = 24.0,
 ) -> Dict[str, Any]:
-    """Upload a local file to Google Drive, clean up old transfers, or logout.
+    """Upload file(s) to Google Drive, delete temporary transfers, clean up, or logout.
 
     Actions:
-    - ``upload`` (default): upload ``file_path`` to ``folder_name`` in the user's
-      Google Drive and return ``file_id`` + ``web_view_link``. If not authorized
-      yet, starts OAuth 2.0 Device Flow and returns ``status="auth_required"``
-      with ``verification_url`` and ``user_code``.
-    - ``cleanup``: delete files older than ``max_age_hours`` created by this app
-      in ``folder_name``.
+    - ``upload`` (default):
+      * Single regular file (``path``) with ``pack_zip=False``: uploads directly
+        and returns ``file_id`` + ``web_view_link``.
+      * Directory ``path``, ``paths=[...]``, or ``pack_zip=True``: packs matched
+        files into ``chunks`` (1..32) temporary ``.zip`` archives for fast batch
+        transfer / parallel subagent processing and returns ``batches`` + ``file_ids``.
+      * By default ``keep=False`` marks uploads as ephemeral so the agent should
+        call ``share_gdrive(action="delete", ...)`` right after downloading into
+        the sandbox (and stale ephemeral files auto-expire via TTL cleanup).
+    - ``delete``: immediately delete ``file_id`` or ``file_ids`` from Drive.
+    - ``cleanup``: delete ephemeral files older than ``max_age_hours`` in ``folder_name``.
     - ``logout``: revoke and delete the local Google Drive OAuth token.
     """
     act = (action or "upload").strip().lower()
     if act == "logout":
         return gdrive_logout()
+    if act == "delete":
+        return delete_gdrive_files(file_id=file_id, file_ids=file_ids)
     if act == "cleanup":
         return cleanup_gdrive_transfers(max_age_hours=max_age_hours, folder_name=folder_name)
     if act != "upload":
-        return {"error": f"Unknown action '{action}'. Use 'upload', 'cleanup', or 'logout'."}
+        return {"error": f"Unknown action '{action}'. Use 'upload', 'delete', 'cleanup', or 'logout'."}
 
-    if not file_path or not str(file_path).strip():
-        return {"error": "path is required for action='upload'"}
-
-    target = Path(str(file_path)).expanduser().resolve()
-    if not target.exists():
-        return {"error": f"File not found: {target}"}
-    if not target.is_file():
-        return {"error": f"Path is not a regular file: {target}"}
-    if _is_inside_protected_config(target):
-        return {"error": "Refusing to upload files from the node configuration directory."}
+    use_batch_zip = bool(pack_zip) or bool(paths) or int(chunks or 1) > 1
+    single_target: Optional[Path] = None
+    if not use_batch_zip:
+        if not file_path or not str(file_path).strip():
+            return {"error": "path or paths is required for action='upload'"}
+        single_target = Path(str(file_path)).expanduser().resolve()
+        if not single_target.exists():
+            return {"error": f"File not found: {single_target}"}
+        if single_target.is_dir():
+            use_batch_zip = True
+        elif not single_target.is_file():
+            return {"error": f"Path is not a regular file: {single_target}"}
+        elif _is_inside_protected_config(single_target):
+            return {"error": "Refusing to upload files from the node configuration directory."}
 
     try:
         access_token, auth_prompt = _AUTH_MANAGER.get_access_token_or_auth_prompt()
@@ -612,49 +840,106 @@ def share_gdrive(
             return auth_prompt
         assert access_token is not None
 
-        mime_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        _maybe_schedule_auto_cleanup(access_token, folder_name=folder_name)
         folder_id = _get_or_create_transfer_folder(access_token, folder_name=folder_name)
 
-        size_bytes = target.stat().st_size
-        if size_bytes <= MULTIPART_THRESHOLD_BYTES:
-            uploaded = _upload_multipart(access_token, target, mime_type, folder_id)
-        else:
-            uploaded = _upload_resumable(access_token, target, mime_type, folder_id)
+        if not use_batch_zip and single_target is not None:
+            uploaded = _upload_file_to_drive(access_token, single_target, folder_id, keep=keep)
+            mime_type = mimetypes.guess_type(single_target.name)[0] or "application/octet-stream"
+            result: Dict[str, Any] = {
+                "status": "ok",
+                "file_id": uploaded["id"],
+                "name": uploaded.get("name", single_target.name),
+                "size_bytes": int(uploaded.get("size", single_target.stat().st_size)),
+                "mime_type": uploaded.get("mimeType", mime_type),
+                "web_view_link": uploaded.get("webViewLink", f"https://drive.google.com/file/d/{uploaded['id']}/view"),
+                "folder_name": folder_name,
+                "ephemeral": not keep,
+            }
+            if not keep:
+                result["cleanup_hint"] = (
+                    f"Temporary transfer: call share_gdrive(action='delete', file_id='{uploaded['id']}') "
+                    "immediately after downloading into your sandbox."
+                )
+            return result
+
+        # Batch / directory ZIP mode
+        collected, default_stem = _collect_batch_files(file_path, paths, glob_pattern=glob_pattern or "*")
+        base_name = (archive_name or default_stem or "transfer").strip().replace(" ", "_")
+        if base_name.lower().endswith(".zip"):
+            base_name = base_name[:-4]
+        chunk_groups = _split_even_chunks(collected, chunks=max(1, int(chunks or 1)))
+
+        batches: List[Dict[str, Any]] = []
+        uploaded_ids: List[str] = []
+        with tempfile.TemporaryDirectory(prefix="rhm_gdrive_zip_") as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            total_chunks = len(chunk_groups)
+            for idx, group in enumerate(chunk_groups, start=1):
+                zip_name = (
+                    f"{base_name}.zip"
+                    if total_chunks == 1
+                    else f"{base_name}_batch_{idx}_of_{total_chunks}.zip"
+                )
+                zip_path = tmp_root / zip_name
+                _build_temp_zip(group, zip_path)
+                uploaded = _upload_file_to_drive(
+                    access_token,
+                    zip_path,
+                    folder_id,
+                    upload_name=zip_name,
+                    keep=keep,
+                )
+                fid = str(uploaded["id"])
+                uploaded_ids.append(fid)
+                batches.append({
+                    "chunk": idx,
+                    "file_id": fid,
+                    "name": uploaded.get("name", zip_name),
+                    "file_count": len(group),
+                    "size_bytes": int(uploaded.get("size", zip_path.stat().st_size)),
+                    "web_view_link": uploaded.get("webViewLink", f"https://drive.google.com/file/d/{fid}/view"),
+                })
+
+        response: Dict[str, Any] = {
+            "status": "ok",
+            "folder_name": folder_name,
+            "ephemeral": not keep,
+            "total_files": len(collected),
+            "batch_count": len(batches),
+            "file_ids": uploaded_ids,
+            "batches": batches,
+        }
+        if len(uploaded_ids) == 1:
+            response["file_id"] = uploaded_ids[0]
+        if not keep:
+            response["cleanup_hint"] = (
+                "Temporary transfer: call share_gdrive(action='delete', file_ids=...) "
+                "immediately after your sandbox/subagents finish downloading."
+            )
+        return response
     except GDriveError as exc:
         return {"error": str(exc)}
 
-    return {
-        "status": "ok",
-        "file_id": uploaded["id"],
-        "name": uploaded.get("name", target.name),
-        "size_bytes": int(uploaded.get("size", size_bytes)),
-        "mime_type": uploaded.get("mimeType", mime_type),
-        "web_view_link": uploaded.get("webViewLink", f"https://drive.google.com/file/d/{uploaded['id']}/view"),
-        "folder_name": folder_name,
-    }
 
-
-def cleanup_gdrive_transfers(max_age_hours: float = 24.0, folder_name: str = TRANSFER_FOLDER_NAME) -> Dict[str, Any]:
-    """Delete files older than ``max_age_hours`` created by this app in the transfer folder."""
+def cleanup_gdrive_transfers(
+    max_age_hours: float = 24.0,
+    folder_name: str = TRANSFER_FOLDER_NAME,
+    ephemeral_only: bool = True,
+) -> Dict[str, Any]:
+    """Delete ephemeral files older than ``max_age_hours`` created by this app in ``folder_name``."""
     try:
         access_token, auth_prompt = _AUTH_MANAGER.get_access_token_or_auth_prompt()
         if auth_prompt is not None:
             return auth_prompt
         assert access_token is not None
 
-        folder_id = _get_or_create_transfer_folder(access_token, folder_name=folder_name)
-        cutoff_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - max_age_hours * 3600))
-        query = f"'{folder_id}' in parents and trashed = false and createdTime < '{cutoff_iso}'"
-        params = urllib.parse.urlencode({"q": query, "fields": "files(id,name)", "pageSize": "100"})
-        status, _, data = _http_json_request("GET", f"{DRIVE_FILES_URL}?{params}", access_token)
-        if status != 200:
-            raise GDriveError(f"Failed to list old transfer files: {data}")
-
-        deleted = []
-        for item in data.get("files") or []:
-            del_status, _, _ = _http_json_request("DELETE", f"{DRIVE_FILES_URL}/{item['id']}", access_token)
-            if del_status in (200, 204):
-                deleted.append({"id": item["id"], "name": item["name"]})
+        deleted = _cleanup_with_token(
+            access_token,
+            max_age_hours=max_age_hours,
+            folder_name=folder_name,
+            ephemeral_only=ephemeral_only,
+        )
     except GDriveError as exc:
         return {"error": str(exc)}
 
