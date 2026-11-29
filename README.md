@@ -203,6 +203,15 @@ Every answer was produced by `system_vitals`, `device_info`, `device_capture` an
 
 ---
 
+## 🆕 What's new in v0.7.5
+
+- **Native Windows desktop control (`desktop_input`)**: zero-dependency mouse/keyboard automation (`get_cursor`, `move`, `click`, `drag`, `scroll`, `type_text` with layout-independent Unicode, `key_press`), plus fast **Windows UI Automation (`get_tree`)** (~600 ms JSON of clickable elements with coordinates — no screenshots needed) and **`sequence`/`wait` batching** (up to 25 steps per call). Guarded by `MESH_READ_ONLY`, `--no-shell`, `--folder`, `sandbox`, Session 0, and `MESH_ENABLE_DESKTOP_INPUT=0`; hidden automatically on non-Windows nodes.
+- **Fast `screen_capture` mode**: optional `format="jpeg"`, `max_side`, `quality`, and `upload_gdrive=True` to shrink ~2.5 MB PNG captures down to ~120 KB JPEGs and return a Drive `file_id` in one call.
+- **Standalone & OAuth polish**: `MESH_SERVER_NAME` override for `serverInfo.name` and documented `MESH_OAUTH_TOKEN_TTL` trade-offs for long Gemini sessions.
+- **Security hardening & cleanup**: hardened Windows `-AdminService` ACLs, `run-hidden.vbs` allowlist, Zip Slip checks in `Launcher.cs`, non-root Docker (`cap_drop: [ALL]`), OIDC PKCE/nonce, and removed legacy v1/SDK clutter. See [docs/releases/v0.7.5.md](docs/releases/v0.7.5.md).
+
+---
+
 ## 🛠️ What Gemini can do on your machine (MCP tools)
 
 **38 tools on the node (`ALL_TOOLS`), 40 through the gateway.** Every one of them runs on your machine under your own user account — the gateway only carries the calls. The two extra ones in bridge mode are the confirmed twins `system_change` (install/remove) and `system_write` (write into a system path); a standalone node does not have them. To save LLM context tokens, `tools/list` supports toolset profiles via `MESH_TOOLSETS` (`all`, `core`, `git`, `web`, `device`, `admin`) and a platform auto-profile (non-Android desktop nodes hide phone-only `device_capture` and `device_messages` by default, and non-Windows hosts also hide `desktop_input`, advertising 36 tools on Windows and 35 on Linux/macOS unless `MESH_DEVICE=1` or `MESH_TOOLSETS=all`).
@@ -565,10 +574,10 @@ The release also ships a single compiled installer, for machines where you would
 not clone or download anything else — `RemoteHarnessMCP-Setup-<version>.exe`:
 
 ```powershell
-.\RemoteHarnessMCP-Setup-0.7.4.exe            # open the visual installer
-.\RemoteHarnessMCP-Setup-0.7.4.exe -Lang ru   # start in Russian
-.\RemoteHarnessMCP-Setup-0.7.4.exe -SelfTest  # headless self-check, prints JSON
-.\RemoteHarnessMCP-Setup-0.7.4.exe --version  # print the version
+.\RemoteHarnessMCP-Setup-0.7.5.exe            # open the visual installer
+.\RemoteHarnessMCP-Setup-0.7.5.exe -Lang ru   # start in Russian
+.\RemoteHarnessMCP-Setup-0.7.5.exe -SelfTest  # headless self-check, prints JSON
+.\RemoteHarnessMCP-Setup-0.7.5.exe --version  # print the version
 ```
 
 It carries the wizard, `install.ps1`, `core/` and `install.sh` inside itself, unpacks them
