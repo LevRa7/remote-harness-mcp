@@ -15,6 +15,7 @@ import http.client
 import io
 import json
 import os
+import re
 import queue
 import secrets
 import socket
@@ -535,6 +536,169 @@ def test_oauth_dcr_blocked_on_public_funnel_host_by_default(monkeypatch):
         httpd.server_close()
 
 
+def test_oauth_refresh_token_persistent_linking_and_restart(tmp_path, monkeypatch):
+    monkeypatch.delenv("MESH_OAUTH_CLIENT_ID", raising=False)
+    monkeypatch.delenv("MESH_OAUTH_CLIENT_SECRET", raising=False)
+    monkeypatch.delenv("MESH_OAUTH_REDIRECT_URI", raising=False)
+
+    clients_path = str(tmp_path / "oauth_clients.json")
+    tokens_path = str(tmp_path / "oauth_tokens.json")
+    httpd, port = _start_standalone_http(auth_token="static-tok-refresh")
+    server.StandaloneMCPHandler.oauth_store = server.StandaloneOAuthStore(
+        token_ttl=60,
+        refresh_token_ttl=3600,
+        clients_path=clients_path,
+        tokens_path=tokens_path,
+    )
+    try:
+        # 1. Metadata advertises refresh_token
+        status, _hdrs, raw_meta = _http_request(port, "GET", "/.well-known/oauth-authorization-server")
+        assert status == 200
+        meta = json.loads(raw_meta.decode("utf-8"))
+        assert "refresh_token" in meta["grant_types_supported"]
+
+        # 2. Register dynamic client & complete authorization_code exchange
+        redirect_uri = "https://claude.ai/api/mcp/auth_callback"
+        status, _hdrs, raw_reg = _http_request(
+            port,
+            "POST",
+            "/oauth/register",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"client_name": "Refresh Test Client", "redirect_uris": [redirect_uri]}).encode("utf-8"),
+        )
+        assert status == 201
+        client_id = json.loads(raw_reg.decode("utf-8"))["client_id"]
+
+        verifier, challenge = _pkce_pair()
+        auth_query = urlencode(
+            {
+                "response_type": "code",
+                "client_id": client_id,
+                "redirect_uri": redirect_uri,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "scope": "mcp",
+            }
+        )
+        status, hdrs, _raw = _http_request(port, "GET", f"/oauth/authorize?{auth_query}")
+        assert status == 302
+        location = hdrs.get("Location") or hdrs.get("location")
+        code = parse_qs(urlsplit(location).query)["code"][0]
+
+        token_form = urlencode(
+            {
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": redirect_uri,
+                "client_id": client_id,
+                "code_verifier": verifier,
+            }
+        ).encode("utf-8")
+        status, _hdrs, raw_tok = _http_request(
+            port,
+            "POST",
+            "/oauth/token",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            body=token_form,
+        )
+        assert status == 200
+        tok_resp = json.loads(raw_tok.decode("utf-8"))
+        first_access = tok_resp["access_token"]
+        refresh_token = tok_resp["refresh_token"]
+        assert refresh_token
+
+        # Persisted file must store SHA-256 digests, never plaintext tokens
+        persisted_text = (tmp_path / "oauth_tokens.json").read_text(encoding="utf-8")
+        assert first_access not in persisted_text
+        assert refresh_token not in persisted_text
+
+        # 3. Simulate server restart by reloading store from disk
+        server.StandaloneMCPHandler.oauth_store = server.StandaloneOAuthStore(
+            token_ttl=60,
+            refresh_token_ttl=3600,
+            clients_path=clients_path,
+            tokens_path=tokens_path,
+        )
+
+        # 4. Refresh after restart returns a new access_token and the SAME refresh_token (no rotation)
+        refresh_form = urlencode(
+            {
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+                "client_id": client_id,
+            }
+        ).encode("utf-8")
+        status, _hdrs, raw_ref = _http_request(
+            port,
+            "POST",
+            "/oauth/token",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            body=refresh_form,
+        )
+        assert status == 200
+        ref_resp = json.loads(raw_ref.decode("utf-8"))
+        second_access = ref_resp["access_token"]
+        assert second_access != first_access
+        assert ref_resp["refresh_token"] == refresh_token
+        assert ref_resp["token_type"] == "Bearer"
+        assert ref_resp["expires_in"] == 60
+        assert ref_resp["scope"] == "mcp"
+
+        # 5. Refreshed access token works on /mcp
+        ping_body = json.dumps({"jsonrpc": "2.0", "id": 9, "method": "ping"}).encode("utf-8")
+        status_mcp, _hdrs_m, raw_m = _http_request(
+            port,
+            "POST",
+            "/mcp",
+            headers={
+                "Authorization": f"Bearer {second_access}",
+                "Content-Type": "application/json",
+            },
+            body=ping_body,
+        )
+        assert status_mcp == 200
+        assert json.loads(raw_m.decode("utf-8"))["id"] == 9
+
+        # 6. Reject unknown refresh token and escalated scope
+        bad_refresh = urlencode(
+            {
+                "grant_type": "refresh_token",
+                "refresh_token": "not-a-valid-refresh-token",
+                "client_id": client_id,
+            }
+        ).encode("utf-8")
+        status_bad, _h, raw_bad = _http_request(
+            port,
+            "POST",
+            "/oauth/token",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            body=bad_refresh,
+        )
+        assert status_bad == 400
+        assert json.loads(raw_bad.decode("utf-8"))["error"] == "invalid_grant"
+
+        bad_scope = urlencode(
+            {
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+                "client_id": client_id,
+                "scope": "mcp admin",
+            }
+        ).encode("utf-8")
+        status_scope, _h, raw_scope = _http_request(
+            port,
+            "POST",
+            "/oauth/token",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            body=bad_scope,
+        )
+        assert status_scope == 400
+        assert json.loads(raw_scope.decode("utf-8"))["error"] == "invalid_scope"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
 def test_oauth_dcr_allowed_on_public_host_only_with_explicit_opt_in(monkeypatch):
     monkeypatch.setenv("MESH_ALLOWED_HOSTS", "node.tailnet.ts.net")
     monkeypatch.setenv("MESH_OAUTH_ALLOW_PUBLIC_DCR", "1")
@@ -550,6 +714,176 @@ def test_oauth_dcr_allowed_on_public_host_only_with_explicit_opt_in(monkeypatch)
         )
         assert s_reg == 201
         assert json.loads(raw_reg.decode("utf-8"))["client_id"].startswith("rhm_")
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_oauth_refresh_token_static_gemini_client_auth(tmp_path):
+    tokens_path = str(tmp_path / "gemini_oauth_tokens.json")
+    store = server.StandaloneOAuthStore(
+        token_ttl=120,
+        refresh_token_ttl=7200,
+        tokens_path=tokens_path,
+        static_client_id="gemini-client-1",
+        static_client_secret="super-secret-value",
+        static_redirect_uri="https://oauth-redirect.googleusercontent.com/r/test-project",
+    )
+    verifier, challenge = _pkce_pair()
+    code, err = store.create_authorization_code(
+        client_id="gemini-client-1",
+        redirect_uri="https://oauth-redirect.googleusercontent.com/r/test-project",
+        code_challenge=challenge,
+        code_challenge_method="S256",
+        scope="mcp",
+    )
+    assert err is None and code is not None
+
+    status, issued = store.exchange_code(
+        code=code,
+        code_verifier=verifier,
+        client_id="gemini-client-1",
+        redirect_uri="https://oauth-redirect.googleusercontent.com/r/test-project",
+        client_secret="super-secret-value",
+    )
+    assert status == 200
+    refresh_token = issued["refresh_token"]
+
+    # Wrong secret must be rejected with 401
+    bad_status, bad_body = store.refresh_access_token(
+        refresh_token=refresh_token,
+        client_id="gemini-client-1",
+        client_secret="wrong-secret",
+    )
+    assert bad_status == 401
+    assert bad_body["error"] == "invalid_client"
+
+    # Valid secret succeeds and preserves the same refresh_token
+    ok_status, refreshed = store.refresh_access_token(
+        refresh_token=refresh_token,
+        client_id="gemini-client-1",
+        client_secret="super-secret-value",
+    )
+    assert ok_status == 200
+    assert refreshed["refresh_token"] == refresh_token
+    assert refreshed["access_token"] != issued["access_token"]
+    assert store.validate_access_token(refreshed["access_token"])
+
+
+def test_oauth_static_gemini_client_blocks_dcr_on_public_funnel_host(tmp_path, monkeypatch):
+    """Static confidential Gemini client works over public Funnel while blocking /oauth/register."""
+    monkeypatch.setenv("MESH_ALLOWED_HOSTS", "node.tailnet.ts.net")
+    monkeypatch.delenv("MESH_OAUTH_ALLOW_PUBLIC_DCR", raising=False)
+    redirect_uri = "https://oauth-redirect.googleusercontent.com/r/test-project"
+    httpd, port = _start_standalone_http(auth_token="static-funnel-secret-999")
+    server.StandaloneMCPHandler.oauth_store = server.StandaloneOAuthStore(
+        token_ttl=120,
+        refresh_token_ttl=7200,
+        clients_path=str(tmp_path / "oauth_clients.json"),
+        tokens_path=str(tmp_path / "oauth_tokens.json"),
+        static_client_id="gemini-static-id",
+        static_client_secret="gemini-static-secret",
+        static_redirect_uri=redirect_uri,
+    )
+    funnel_headers = {"Host": "node.tailnet.ts.net", "X-Forwarded-Proto": "https"}
+    try:
+        # 1. Discovery works and hides registration_endpoint
+        s_meta, _h, raw_meta = _http_request(port, "GET", "/.well-known/oauth-authorization-server", headers=funnel_headers)
+        assert s_meta == 200
+        meta = json.loads(raw_meta.decode("utf-8"))
+        assert "registration_endpoint" not in meta
+        assert "refresh_token" in meta["grant_types_supported"]
+
+        # 2. Direct POST /oauth/register MUST be rejected with 403
+        s_reg, _h, raw_reg = _http_request(
+            port,
+            "POST",
+            "/oauth/register",
+            headers={**funnel_headers, "Content-Type": "application/json"},
+            body=json.dumps({"redirect_uris": ["https://attacker.example/cb"]}).encode("utf-8"),
+        )
+        assert s_reg == 403
+        assert json.loads(raw_reg.decode("utf-8"))["error"] == "access_denied"
+
+        # 3. GET /oauth/authorize renders Consent UI; POST deny says Access denied
+        verifier, challenge = _pkce_pair()
+        auth_q = urlencode(
+            {
+                "response_type": "code",
+                "client_id": "gemini-static-id",
+                "redirect_uri": redirect_uri,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "state": "st-1",
+                "scope": "mcp",
+            }
+        )
+        s_get1, _h, raw_get1 = _http_request(port, "GET", f"/oauth/authorize?{auth_q}", headers=funnel_headers)
+        assert s_get1 == 200
+        m1 = re.search(r'name="consent_id" value="([^"]+)"', raw_get1.decode("utf-8"))
+        assert m1
+        s_deny, _h, raw_deny = _http_request(
+            port,
+            "POST",
+            "/oauth/authorize",
+            headers={**funnel_headers, "Content-Type": "application/x-www-form-urlencoded", "Origin": "https://gemini.google.com"},
+            body=urlencode({"consent_id": m1.group(1), "decision": "deny"}).encode("utf-8"),
+        )
+        assert s_deny == 200
+        deny_html = raw_deny.decode("utf-8")
+        assert "Access denied" in deny_html
+        assert "error=access_denied" in deny_html
+
+        # 4. Approve flow -> code -> exchange with client_secret -> Bearer works on /mcp
+        s_get2, _h, raw_get2 = _http_request(port, "GET", f"/oauth/authorize?{auth_q}", headers=funnel_headers)
+        assert s_get2 == 200
+        m2 = re.search(r'name="consent_id" value="([^"]+)"', raw_get2.decode("utf-8"))
+        assert m2
+        s_ok, _h, raw_ok = _http_request(
+            port,
+            "POST",
+            "/oauth/authorize",
+            headers={**funnel_headers, "Content-Type": "application/x-www-form-urlencoded", "Origin": "https://gemini.google.com"},
+            body=urlencode({"consent_id": m2.group(1), "decision": "approve"}).encode("utf-8"),
+        )
+        assert s_ok == 200
+        ok_html = raw_ok.decode("utf-8")
+        assert "Access approved" in ok_html
+        m_code = re.search(r"code=([A-Za-z0-9_-]+)", ok_html)
+        assert m_code
+        code = m_code.group(1)
+
+        token_form = urlencode(
+            {
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": redirect_uri,
+                "client_id": "gemini-static-id",
+                "client_secret": "gemini-static-secret",
+                "code_verifier": verifier,
+            }
+        ).encode("utf-8")
+        s_tok, _h, raw_tok = _http_request(
+            port,
+            "POST",
+            "/oauth/token",
+            headers={**funnel_headers, "Content-Type": "application/x-www-form-urlencoded"},
+            body=token_form,
+        )
+        assert s_tok == 200
+        tok_resp = json.loads(raw_tok.decode("utf-8"))
+        assert tok_resp["access_token"] and tok_resp["refresh_token"]
+
+        ping = json.dumps({"jsonrpc": "2.0", "id": 77, "method": "ping"}).encode("utf-8")
+        s_mcp, _h, raw_mcp = _http_request(
+            port,
+            "POST",
+            "/mcp",
+            headers={**funnel_headers, "Authorization": f"Bearer {tok_resp['access_token']}", "Content-Type": "application/json"},
+            body=ping,
+        )
+        assert s_mcp == 200
+        assert json.loads(raw_mcp.decode("utf-8"))["id"] == 77
     finally:
         httpd.shutdown()
         httpd.server_close()
