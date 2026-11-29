@@ -2440,13 +2440,16 @@ async def messages_endpoint(request: Request):
                 },
                 {
                     "name": "desktop_input",
-                    "description": "Simulate mouse clicks, drag, scroll, and keyboard input on Windows desktop.",
+                    "description": "Inspect Windows UI tree (get_tree), batch steps (sequence), and simulate mouse/keyboard input on Windows desktop.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
                             "action": {
                                 "type": "string",
-                                "enum": ["get_cursor", "move", "click", "drag", "scroll", "type_text", "key_press"],
+                                "enum": [
+                                    "get_cursor", "get_tree", "move", "click", "drag",
+                                    "scroll", "type_text", "key_press", "wait", "sequence",
+                                ],
                             },
                             "x": {"type": "integer"},
                             "y": {"type": "integer"},
@@ -2459,6 +2462,11 @@ async def messages_endpoint(request: Request):
                             "text": {"type": "string"},
                             "key": {"type": "string"},
                             "keys": {"type": "array", "items": {"type": "string"}},
+                            "ms": {"type": "integer"},
+                            "window": {"type": "string"},
+                            "query": {"type": "string"},
+                            "max_items": {"type": "integer"},
+                            "steps": {"type": "array", "items": {"type": "object"}},
                         },
                         "required": ["action"],
                     }

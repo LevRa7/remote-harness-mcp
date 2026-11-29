@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import os
+import subprocess
 import time
 
 if os.name == "nt":
@@ -14,13 +16,19 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 DESKTOP_INPUT_ACTIONS: Tuple[str, ...] = (
     "get_cursor",
+    "get_tree",
     "move",
     "click",
     "drag",
     "scroll",
     "type_text",
     "key_press",
+    "wait",
+    "sequence",
 )
+
+MAX_SEQUENCE_STEPS = 25
+MAX_WAIT_MS = 15000
 
 MOUSE_BUTTONS: Tuple[str, ...] = ("left", "right", "middle")
 
@@ -249,6 +257,143 @@ def desktop_input_enabled() -> bool:
     return str(raw).strip().lower() not in ("0", "false", "no", "off")
 
 
+
+
+_UIA_TREE_PS = r"""
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
+$WinFilter = $env:RHM_UIA_WIN
+$QueryFilter = $env:RHM_UIA_QUERY
+$MaxItems = [int]$env:RHM_UIA_MAX
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class RhmWin32 { [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); }'
+$win = $null
+if ($WinFilter) {
+    $root = [System.Windows.Automation.AutomationElement]::RootElement
+    $winCond = New-Object System.Windows.Automation.PropertyCondition(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::Window
+    )
+    $wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $winCond)
+    foreach ($w in $wins) {
+        try {
+            if ($w.Current.Name -and $w.Current.Name.IndexOf($WinFilter, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                $win = $w
+                break
+            }
+        } catch {}
+    }
+}
+if ($win -eq $null) {
+    $hwnd = [RhmWin32]::GetForegroundWindow()
+    if ($hwnd -ne [IntPtr]::Zero) {
+        try { $win = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd) } catch {}
+    }
+}
+if ($win -eq $null) {
+    $win = [System.Windows.Automation.AutomationElement]::FocusedElement
+}
+if ($win -eq $null) {
+    @{ ok = $false; error = "no active window found" } | ConvertTo-Json -Compress
+    exit 0
+}
+$cond = New-Object System.Windows.Automation.OrCondition(
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)),
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit)),
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Hyperlink)),
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::TabItem)),
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::ComboBox)),
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::MenuItem))
+)
+$els = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+$out = New-Object System.Collections.ArrayList
+foreach ($el in $els) {
+    try {
+        $c = $el.Current
+        if ($c.IsOffscreen) { continue }
+        $r = $c.BoundingRectangle
+        if ([double]::IsInfinity($r.Width) -or [double]::IsNaN($r.Width) -or $r.Width -le 2 -or $r.Height -le 2) { continue }
+        $name = ([regex]::Replace($c.Name, "\s+", " ")).Trim()
+        if (-not $name) { continue }
+        if ($QueryFilter -and $name.IndexOf($QueryFilter, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+        [void]$out.Add([pscustomobject]@{
+            t = $c.ControlType.ProgrammaticName.Replace("ControlType.", "")
+            n = if ($name.Length -gt 90) { $name.Substring(0, 90) } else { $name }
+            x = [int]($r.X + $r.Width / 2)
+            y = [int]($r.Y + $r.Height / 2)
+            w = [int]$r.Width
+            h = [int]$r.Height
+        })
+        if ($out.Count -ge $MaxItems) { break }
+    } catch {}
+}
+@{
+    ok = $true
+    window = $win.Current.Name
+    count = $out.Count
+    items = @($out)
+} | ConvertTo-Json -Compress -Depth 4
+"""
+
+
+def _execute_get_tree(args: Dict[str, Any]) -> Dict[str, Any]:
+    """Return interactive UI elements and center coordinates via Windows UI Automation."""
+    import base64
+
+    win_filter = str(args.get("window") or "").strip()
+    query_filter = str(args.get("query") or "").strip()
+    try:
+        max_items = max(1, min(200, int(args.get("max_items") or 80)))
+    except (TypeError, ValueError):
+        max_items = 80
+
+    t0 = time.perf_counter()
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    env = os.environ.copy()
+    env["RHM_UIA_WIN"] = win_filter
+    env["RHM_UIA_QUERY"] = query_filter
+    env["RHM_UIA_MAX"] = str(max_items)
+    encoded = base64.b64encode(_UIA_TREE_PS.encode("utf-16-le")).decode("ascii")
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+            capture_output=True,
+            timeout=12,
+            env=env,
+            creationflags=creationflags,
+        )
+    except subprocess.TimeoutExpired:
+        return {"error": "get_tree timed out after 12s"}
+    except Exception as exc:
+        return {"error": f"get_tree failed to launch PowerShell UIA: {exc}"}
+
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    raw_out = proc.stdout.decode("utf-8", errors="replace").strip()
+    if proc.returncode != 0 or not raw_out:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        return {"error": f"get_tree failed (exit {proc.returncode}): {err or 'empty output'}"}
+    try:
+        payload = json.loads(raw_out)
+    except Exception as exc:
+        return {"error": f"get_tree returned invalid JSON: {exc}"}
+    if not payload.get("ok"):
+        return {"error": str(payload.get("error") or "get_tree failed")}
+    items = payload.get("items")
+    if isinstance(items, dict):
+        items = [items]
+    elif not isinstance(items, list):
+        items = []
+    return {
+        "ok": True,
+        "action": "get_tree",
+        "window": str(payload.get("window") or ""),
+        "count": len(items),
+        "elapsed_ms": elapsed_ms,
+        "items": items,
+    }
+
+
 def execute_desktop_input(args: Dict[str, Any], *, user32: Any = None) -> Dict[str, Any]:
     """Execute a desktop mouse/keyboard action on Windows interactive sessions."""
     if not desktop_input_enabled():
@@ -256,8 +401,58 @@ def execute_desktop_input(args: Dict[str, Any], *, user32: Any = None) -> Dict[s
             "error": "desktop_input_disabled: desktop input is disabled on this node (MESH_ENABLE_DESKTOP_INPUT=0)."
         }
     action = str(args.get("action") or "").strip().lower()
+    if not action and isinstance(args.get("steps"), list):
+        action = "sequence"
     if action not in DESKTOP_INPUT_ACTIONS:
         return {"error": f"invalid action {action!r}; expected one of {', '.join(DESKTOP_INPUT_ACTIONS)}"}
+
+    if action == "wait":
+        try:
+            ms = int(args.get("ms") if args.get("ms") is not None else 500)
+        except (TypeError, ValueError):
+            return {"error": "wait requires integer ms"}
+        ms = max(0, min(MAX_WAIT_MS, ms))
+        time.sleep(ms / 1000.0)
+        return {"ok": True, "action": "wait", "ms": ms}
+
+    if action == "sequence":
+        steps = args.get("steps")
+        if not isinstance(steps, list) or not steps:
+            return {"error": "sequence requires a non-empty list of steps"}
+        if len(steps) > MAX_SEQUENCE_STEPS:
+            return {"error": f"sequence exceeds {MAX_SEQUENCE_STEPS} steps limit"}
+        results: List[Dict[str, Any]] = []
+        for idx, step in enumerate(steps):
+            if not isinstance(step, dict):
+                return {
+                    "ok": False,
+                    "action": "sequence",
+                    "completed": idx,
+                    "failed_step": idx,
+                    "error": f"step {idx} must be an object",
+                    "results": results,
+                }
+            if str(step.get("action") or "").strip().lower() == "sequence":
+                return {
+                    "ok": False,
+                    "action": "sequence",
+                    "completed": idx,
+                    "failed_step": idx,
+                    "error": "nested sequence actions are not allowed",
+                    "results": results,
+                }
+            step_res = execute_desktop_input(step, user32=user32)
+            results.append(step_res)
+            if "error" in step_res or step_res.get("available") is False:
+                return {
+                    "ok": False,
+                    "action": "sequence",
+                    "completed": idx,
+                    "failed_step": idx,
+                    "error": step_res.get("error", "step failed"),
+                    "results": results,
+                }
+        return {"ok": True, "action": "sequence", "completed": len(results), "results": results}
 
     if user32 is None:
         if os.name != "nt":
@@ -273,6 +468,9 @@ def execute_desktop_input(args: Dict[str, Any], *, user32: Any = None) -> Dict[s
                 "error": "node runs in Windows session 0 (SESSIONNAME=Services) with no interactive desktop",
             }
         user32 = ctypes.windll.user32
+
+    if action == "get_tree":
+        return _execute_get_tree(args)
 
     _ensure_dpi_aware(user32)
     bounds = _virtual_screen_bounds(user32)
