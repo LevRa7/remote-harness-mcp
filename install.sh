@@ -1075,7 +1075,7 @@ if [ ! -f "$SCRIPT_DIR/core/agent.py" ]; then
     # tests/test_installer_bootstrap.py walks this list recursively and imports the
     # result, so neither failure can ship again.
     for f in core/__init__.py core/agent.py \
-             core/control.py core/device.py core/domain.py core/goal.py core/mcp_tools.py core/menu.py core/paths.py \
+             core/control.py core/desktop_input.py core/device.py core/domain.py core/goal.py core/mcp_tools.py core/menu.py core/paths.py \
              core/policies.py core/rekey.py \
              core/sandbox.py core/schedule.py core/server.py core/settings.py core/termux.py core/landing.py \
              core/updater.py core/usage.py core/version.py core/vitals.py core/web_share.py core/gdrive_transfer.py core/web_settings.py \
