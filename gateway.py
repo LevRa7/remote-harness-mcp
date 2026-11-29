@@ -2449,6 +2449,31 @@ async def messages_endpoint(request: Request):
                     }
                 },
                 {
+                    "name": "desktop_input",
+                    "description": "Simulate mouse clicks, drag, scroll, and keyboard input on Windows desktop.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "action": {
+                                "type": "string",
+                                "enum": ["get_cursor", "move", "click", "drag", "scroll", "type_text", "key_press"],
+                            },
+                            "x": {"type": "integer"},
+                            "y": {"type": "integer"},
+                            "to_x": {"type": "integer"},
+                            "to_y": {"type": "integer"},
+                            "button": {"type": "string", "enum": ["left", "right", "middle"]},
+                            "count": {"type": "integer"},
+                            "delta_y": {"type": "integer"},
+                            "delta_x": {"type": "integer"},
+                            "text": {"type": "string"},
+                            "key": {"type": "string"},
+                            "keys": {"type": "array", "items": {"type": "string"}},
+                        },
+                        "required": ["action"],
+                    }
+                },
+                {
                     "name": "get_orchestration_skill",
                     "description": "Load the node orchestration rules.",
                     "inputSchema": {"type": "object", "properties": {}, "required": []}
@@ -4037,6 +4062,12 @@ TOOL_ANNOTATIONS = {
     # A screenshot writes one PNG on the node and reads the screen; nothing is
     # installed, removed or published, so it needs no dialog.
     "screen_capture": _ANNOT_UNCONFIRMED_WRITE,
+    "desktop_input": {
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": False,
+    },
     # The device branch (torch, volume, TTS, camera, microphone, location, SMS,
     # contacts, ...): the node executes it and the node refuses it - MESH_DEVICE,
     # MESH_DEVICE_ACTIONS, MESH_DEVICE_PIM and MESH_READ_ONLY are checked before
