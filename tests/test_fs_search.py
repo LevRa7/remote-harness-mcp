@@ -114,3 +114,48 @@ def test_mcp_tools_glob_and_grep_pass_new_options(tmp_path):
     s = mcp_tools.call_tool("grep_search", {"pattern": "HELLO", "max_depth": 0, "time_budget_ms": 5000})
     assert s["count"] == 1
     assert s["matches"][0]["path"].endswith("top.py")
+
+
+def test_glob_find_use_index_only_reports_stale_root(tmp_path, monkeypatch):
+    import sqlite3
+    from core import fs_index
+
+    root = tmp_path / "stale_proj"
+    root.mkdir()
+    (root / "report.pdf").write_text("pdf", encoding="utf-8")
+
+    idx = fs_index.FileIndex(db_path=str(tmp_path / "stale_mcp.db"))
+    idx.refresh_root(str(root))
+    old_ts = time.time() - (fs_index.DEFAULT_MAX_AGE_SEC + 300.0)
+    conn = sqlite3.connect(idx.db_path)
+    try:
+        with conn:
+            conn.execute("UPDATE index_roots SET indexed_at = ?", (old_ts,))
+    finally:
+        conn.close()
+
+    monkeypatch.setattr(fs_index, "default_index", lambda: idx)
+    res = mcp_tools.call_tool("glob_find", {"path": str(root), "pattern": "*.pdf", "use_index": "only"})
+    assert res["stale"] is True
+    assert res["indexed"] is True
+    assert res["age_sec"] >= fs_index.DEFAULT_MAX_AGE_SEC
+    assert "stale" in res["note"].lower()
+    assert "not yet covered" not in res["note"].lower()
+
+
+def test_fs_index_refresh_without_roots_uses_current_workspace_after_cd(tmp_path, monkeypatch):
+    from core import control, fs_index
+
+    ws_a = tmp_path / "ws_a"
+    ws_b = tmp_path / "ws_b"
+    ws_a.mkdir()
+    ws_b.mkdir()
+    (ws_b / "inside_b.txt").write_text("b", encoding="utf-8")
+
+    idx = fs_index.FileIndex(db_path=str(tmp_path / "cd_ws.db"))
+    monkeypatch.setattr(fs_index, "default_index", lambda: idx)
+    mcp_tools.configure(workspace=str(ws_a), read_only=False)
+    control.set_workspace(str(ws_b))
+    res = mcp_tools.call_tool("fs_index", {"action": "refresh", "background": False})
+    assert res["ok"] is True
+    assert res["results"][0]["root"] == os.path.realpath(str(ws_b))

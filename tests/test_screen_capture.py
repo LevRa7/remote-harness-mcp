@@ -149,3 +149,31 @@ def test_real_capture_on_windows(tmp_path):
     assert result["width"] > 0 and result["height"] > 0
     assert result["bytes"] > 1024
     assert target.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+
+def test_screen_capture_includes_elapsed_ms(monkeypatch, tmp_path):
+    data = png.encode_rgb(2, 1, [bytes([255, 0, 0, 0, 255, 0])])
+
+    class Desktop(object):
+        scenario = "windows"
+
+        def screenshot_png(self):
+            return data
+
+    monkeypatch.setattr(mcp_tools.platforms, "backend", lambda scenario=None: Desktop())
+    target = tmp_path / "timed.png"
+    result = mcp_tools.call_tool("screen_capture", {"path": str(target)})
+    assert result["ok"] is True
+    assert isinstance(result.get("elapsed_ms"), int)
+    assert result["elapsed_ms"] >= 0
+
+    class Headless(object):
+        scenario = "linux"
+
+        def screenshot_png(self):
+            return None
+
+    monkeypatch.setattr(mcp_tools.platforms, "backend", lambda scenario=None: Headless())
+    no_screen = mcp_tools.call_tool("screen_capture", {})
+    assert no_screen["available"] is False
+    assert isinstance(no_screen.get("elapsed_ms"), int)
+    assert no_screen["elapsed_ms"] >= 0

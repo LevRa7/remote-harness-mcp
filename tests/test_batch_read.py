@@ -84,3 +84,31 @@ def test_batch_read_works_in_read_only_mode(tmp_path):
         assert res["results"][0]["ok"] is True
     finally:
         mcp_tools.configure(read_only=False)
+
+def test_batch_read_allows_git_win_places_and_fs_index_status_only(tmp_path, monkeypatch):
+    mcp_tools.configure(workspace=str(tmp_path), read_only=False)
+    monkeypatch.setitem(mcp_tools._HANDLERS, "git_status", lambda a: {"ok": True, "branch": "main"})
+    monkeypatch.setitem(mcp_tools._HANDLERS, "git_diff", lambda a: {"ok": True, "diff": ""})
+    monkeypatch.setitem(mcp_tools._HANDLERS, "win_places", lambda a: {"ok": True, "places": []})
+    monkeypatch.setitem(mcp_tools._HANDLERS, "fs_index", lambda a: {"ok": True, "action": a.get("action")})
+
+    res = mcp_tools.call_tool("batch_read", {
+        "ops": [
+            {"id": "gs", "tool": "git_status", "args": {}},
+            {"id": "gd", "tool": "git_diff", "args": {}},
+            {"id": "wp", "tool": "win_places", "args": {}},
+            {"id": "fs_ok", "tool": "fs_index", "args": {"action": "status"}},
+            {"id": "fs_default", "tool": "fs_index", "args": {}},
+            {"id": "fs_bad", "tool": "fs_index", "args": {"action": "refresh"}},
+        ]
+    })
+
+    assert res["total"] == 6
+    assert res["completed"] == 5
+    by_id = {r["id"]: r for r in res["results"]}
+    assert by_id["gs"]["ok"] is True
+    assert by_id["gd"]["ok"] is True
+    assert by_id["wp"]["ok"] is True
+    assert by_id["fs_ok"]["ok"] is True and by_id["fs_ok"]["data"]["action"] == "status"
+    assert by_id["fs_default"]["ok"] is True and by_id["fs_default"]["data"]["action"] == "status"
+    assert by_id["fs_bad"]["ok"] is False and "not allowed" in by_id["fs_bad"]["error"]

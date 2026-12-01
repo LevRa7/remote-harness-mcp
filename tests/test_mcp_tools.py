@@ -762,3 +762,99 @@ def test_a_piped_python_child_streams_its_output(monkeypatch):
 
     monkeypatch.setenv("PYTHONUNBUFFERED", "0")
     assert mcp_tools._child_env()["PYTHONUNBUFFERED"] == "0"
+
+def test_server_job_output_nonzero_exit_and_killed_not_mcp_error(monkeypatch):
+    from core.server import create_mcp_server
+
+    server = create_mcp_server()
+    monkeypatch.setitem(
+        mcp_tools._HANDLERS,
+        "job_output",
+        lambda a: {
+            "status": "exited",
+            "exit_code": 2,
+            "stdout": "",
+            "stderr": "failed",
+            "next_cursor": None,
+            "duration": 0.1,
+            "truncated": False,
+        },
+    )
+    status, resp = server.handle_jsonrpc({
+        "jsonrpc": "2.0",
+        "id": 201,
+        "method": "tools/call",
+        "params": {"name": "job_output", "arguments": {"job_id": "job-1"}},
+    })
+    assert status == 200
+    assert resp["result"]["isError"] is False
+
+    monkeypatch.setitem(
+        mcp_tools._HANDLERS,
+        "job_output",
+        lambda a: {
+            "status": "killed",
+            "exit_code": -9,
+            "stdout": "",
+            "stderr": "",
+            "next_cursor": None,
+            "duration": 0.2,
+            "truncated": False,
+        },
+    )
+    status, resp = server.handle_jsonrpc({
+        "jsonrpc": "2.0",
+        "id": 202,
+        "method": "tools/call",
+        "params": {"name": "job_output", "arguments": {"job_id": "job-2"}},
+    })
+    assert status == 200
+    assert resp["result"]["isError"] is False
+
+    # Actual tool error (missing job) must still set isError=True.
+    monkeypatch.setitem(
+        mcp_tools._HANDLERS,
+        "job_output",
+        lambda a: {"error": "job not found: nope"},
+    )
+    status, resp = server.handle_jsonrpc({
+        "jsonrpc": "2.0",
+        "id": 203,
+        "method": "tools/call",
+        "params": {"name": "job_output", "arguments": {"job_id": "nope"}},
+    })
+    assert status == 200
+    assert resp["result"]["isError"] is True
+
+
+def test_get_orchestration_skill_hides_inactive_tools():
+    raw = open(mcp_tools._skill_path(), "r", encoding="utf-8").read()
+    desktop_tools = frozenset(
+        t["name"] for t in mcp_tools.list_tools(is_android=False, is_windows=True, device_enabled=False)
+    )
+    filtered_desktop = mcp_tools._filter_orchestration_skill(raw, active_tools=desktop_tools)
+    assert "Remote Harness" in filtered_desktop
+    assert "## Goal" not in filtered_desktop
+    assert "`system_change`" not in filtered_desktop
+    assert "`device_control(" not in filtered_desktop
+    assert "`device_capture(" not in filtered_desktop
+    assert "`device_messages(" not in filtered_desktop
+    assert "`device_info(" in filtered_desktop
+    assert "`screen_capture(" in filtered_desktop
+
+    headless_tools = frozenset(
+        t["name"] for t in mcp_tools.list_tools(
+            is_android=False, is_windows=False, has_display=False, device_enabled=False
+        )
+    )
+    filtered_headless = mcp_tools._filter_orchestration_skill(raw, active_tools=headless_tools)
+    assert "`screen_capture(" not in filtered_headless
+
+    android_tools = frozenset(
+        t["name"] for t in mcp_tools.list_tools(is_android=True, is_windows=False, device_enabled=False)
+    ) | frozenset({"goal"})
+    filtered_android = mcp_tools._filter_orchestration_skill(raw, active_tools=android_tools)
+    assert "## Goal" in filtered_android
+    assert "`device_control(" in filtered_android
+    assert "`device_capture(" in filtered_android
+    assert "`device_messages(" in filtered_android

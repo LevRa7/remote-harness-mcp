@@ -32,6 +32,34 @@ _EMPTY: Dict[str, Any] = {
 }
 
 
+def _normalize_disk(disk: Dict[str, Any], os_name: str) -> Dict[str, Any]:
+    """Normalize disk metrics so ``used = total - free`` (matching ``df`` on
+    Linux ext4 with root-reserved blocks) and ensure ``mount`` is present."""
+    normalized = dict(disk)
+    try:
+        total_gb = round(max(0.0, float(normalized.get("total_gb") or 0.0)), 1)
+    except (TypeError, ValueError):
+        total_gb = 0.0
+    try:
+        free_gb = round(max(0.0, float(normalized.get("free_gb") or 0.0)), 1)
+    except (TypeError, ValueError):
+        free_gb = 0.0
+    if total_gb > 0.0:
+        free_gb = min(free_gb, total_gb)
+        used_gb = round(max(0.0, total_gb - free_gb), 1)
+        used_pct = round(max(0.0, min(100.0, (used_gb / total_gb) * 100.0)), 1)
+    else:
+        used_gb = 0.0
+        used_pct = 0.0
+    normalized["total_gb"] = total_gb
+    normalized["used_gb"] = used_gb
+    normalized["free_gb"] = free_gb
+    normalized["used_pct"] = used_pct
+    if not normalized.get("mount"):
+        normalized["mount"] = "C:\\" if str(os_name).lower() == "windows" else "/"
+    return normalized
+
+
 def get_host_vitals() -> Dict[str, Any]:
     """CPU load, RAM and disk of this host, in the shape every consumer expects.
 
@@ -66,6 +94,7 @@ def get_host_vitals() -> Dict[str, Any]:
             result["hostname"] = "unknown"
     if not result.get("os"):
         result["os"] = platform.system()
+    result["disk"] = _normalize_disk(result["disk"], str(result.get("os") or ""))
     return result
 
 

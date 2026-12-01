@@ -65,6 +65,7 @@ except Exception as _vitals_import_error:  # pragma: no cover
     logger.debug("core.vitals unavailable (%s); using inline vitals collector", _vitals_import_error)
 
 # Shared tool logic.  core.mcp_tools is stdlib-only, so this import always works.
+from core import control  # noqa: E402
 from core import landing  # noqa: E402
 from core import mcp_tools  # noqa: E402
 
@@ -132,8 +133,8 @@ MAX_OUTPUT_CHARS = 50000
 
 
 def _workspace_dir() -> str:
-    """Base directory used to resolve relative paths (MESH_WORKSPACE or cwd)."""
-    return os.environ.get("MESH_WORKSPACE") or os.getcwd()
+    """Base directory used to resolve relative paths (workspace.txt, MESH_WORKSPACE, or cwd)."""
+    return control.workspace() or os.environ.get("MESH_WORKSPACE") or os.getcwd()
 
 
 # ---------------------------------------------------------------------------
@@ -461,7 +462,8 @@ class RemoteHarnessMCPServer(object):
             }
 
         try:
-            value = mcp_tools.call_tool(name, arguments)
+            with control.standalone_context():
+                value = mcp_tools.call_tool(name, arguments)
         except Exception as exc:  # defensive: call_tool itself never raises
             # A failing tool is an MCP tool error, NOT a JSON-RPC error.
             logger.exception("Tool %r raised", name)
@@ -481,7 +483,7 @@ class RemoteHarnessMCPServer(object):
             "id": req_id,
             "result": {
                 "content": self._result_to_content(value),
-                "isError": self._is_error_result(value),
+                "isError": self._is_error_result(value, tool_name=name),
             },
         }
 
@@ -525,12 +527,14 @@ class RemoteHarnessMCPServer(object):
                     raise _InvalidParams("'%s' must be an integer" % key)
 
     @staticmethod
-    def _is_error_result(value: Any) -> bool:
+    def _is_error_result(value: Any, tool_name: Optional[str] = None) -> bool:
         if isinstance(value, dict):
             if value.get("error"):
                 return True
             if value.get("ok") is False:
                 return True
+            if tool_name == "job_output":
+                return False
             if "exit_code" in value:
                 return value.get("exit_code") not in (0, None)
         return False
@@ -581,7 +585,7 @@ def _standalone_public_url() -> str:
 def configure_tools_from_env() -> None:
     """Apply MESH_* environment settings to the shared tool module."""
     mcp_tools.configure(
-        workspace=os.environ.get("MESH_WORKSPACE") or os.getcwd(),
+        workspace=control.workspace() or os.environ.get("MESH_WORKSPACE") or os.getcwd(),
         read_only=_env_flag("MESH_READ_ONLY"),
         write_roots=os.environ.get("MESH_WRITE_ROOTS") or None,
         jobs_dir=os.environ.get("MESH_JOBS_DIR") or None,
@@ -2636,11 +2640,13 @@ def run_standalone_server(
         host,
         port,
     )
+    control.set_standalone_online(True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:  # pragma: no cover - interactive shutdown
         logger.info("Standalone server stopped.")
     finally:
+        control.set_standalone_online(False)
         if tunnel_proc is not None:
             try:
                 tunnel_proc.terminate()

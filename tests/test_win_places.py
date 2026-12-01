@@ -146,3 +146,88 @@ def test_win_places_tool_and_batch_read_and_read_only():
         assert "known_folders" in batched["results"][0]["data"]
     finally:
         mcp_tools.configure(read_only=False)
+
+
+def test_top_level_dirs_filters_dollar_system_folders(tmp_path):
+    for name in ("$SysReset", "$WinREAgent", "$Recycle.Bin", "System Volume Information", "Projects", "Users"):
+        (tmp_path / name).mkdir()
+    dirs = places._top_level_dirs(str(tmp_path), 20)
+    assert dirs == ["Projects", "Users"]
+
+
+def test_drives_overview_skips_empty_removable_by_default(monkeypatch):
+    # Bitmask: C (2, fixed), E (4, empty removable), F (5, populated removable)
+    mask = (1 << 2) | (1 << 4) | (1 << 5)
+
+    class FakeWinApi:
+        @staticmethod
+        def GetLogicalDrives():
+            return mask
+
+        @staticmethod
+        def GetDriveTypeW(root):
+            return 3 if root.startswith("C:") else 2
+
+        @staticmethod
+        def GetDiskFreeSpaceExW(root, avail, total, free):
+            if root.startswith("E:"):
+                return 0
+            total._obj.value = 100 * (1024 ** 3)
+            free._obj.value = 40 * (1024 ** 3)
+            return 1
+
+    monkeypatch.setattr(places, "IS_WINDOWS", True)
+    monkeypatch.setattr(places, "winapi", FakeWinApi)
+    monkeypatch.setattr(places, "_top_level_dirs", lambda root, limit: [])
+
+    default_drives = places.drives_overview(top_level_limit=5)
+    assert [d["root"] for d in default_drives] == ["C:\\", "F:\\"]
+
+    all_drives = places.drives_overview(top_level_limit=5, include_empty_removable=True)
+    assert [d["root"] for d in all_drives] == ["C:\\", "E:\\", "F:\\"]
+    assert all_drives[1]["total_gb"] is None
+
+
+def test_posix_known_folders_xdg_and_wsl_mnt_drives(tmp_path, monkeypatch):
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    docs = fake_home / "MyDocs"
+    dls = fake_home / "Загрузки"
+    desk = fake_home / "CustomDesktop"
+    for d in (docs, dls, desk):
+        d.mkdir()
+
+    cfg_dir = fake_home / ".config"
+    cfg_dir.mkdir()
+    (cfg_dir / "user-dirs.dirs").write_text(
+        'XDG_DOCUMENTS_DIR="$HOME/MyDocs"\n'
+        'XDG_DOWNLOAD_DIR="$HOME/Загрузки"\n'
+        'XDG_DESKTOP_DIR="$HOME/NonExistent"\n',
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(places, "IS_WINDOWS", False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(cfg_dir))
+    monkeypatch.setenv("XDG_DESKTOP_DIR", str(desk))
+    monkeypatch.delenv("XDG_DOCUMENTS_DIR", raising=False)
+    monkeypatch.delenv("XDG_DOWNLOAD_DIR", raising=False)
+    monkeypatch.setattr(os.path, "expanduser", lambda p: str(fake_home) if p == "~" else p)
+
+    folders = places.known_folders()
+    assert folders["documents"] == os.path.realpath(str(docs))
+    assert folders["downloads"] == os.path.realpath(str(dls))
+    assert folders["desktop"] == os.path.realpath(str(desk))
+
+    # WSL2 /mnt/[a-z] mount detection
+    fake_mnt = tmp_path / "mnt"
+    (fake_mnt / "c").mkdir(parents=True)
+    (fake_mnt / "c" / "Users").mkdir()
+    (fake_mnt / "c" / "$SysReset").mkdir()
+    (fake_mnt / "d").mkdir()
+    (fake_mnt / "wslg").mkdir()  # multi-letter, must be ignored
+
+    monkeypatch.setattr(places, "_WSL_MNT_ROOT", str(fake_mnt))
+    drives = places.drives_overview(top_level_limit=10)
+    wsl_mounts = [d for d in drives if d["type"] == "wsl_mount"]
+    assert [d["root"] for d in wsl_mounts] == [str(fake_mnt / "c"), str(fake_mnt / "d")]
+    assert wsl_mounts[0]["top_dirs"] == ["Users"]

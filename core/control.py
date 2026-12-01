@@ -17,10 +17,12 @@ every call, so a toggle takes effect immediately without restarting the service.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 from core import paths
 
@@ -279,6 +281,32 @@ def _heartbeat_age() -> Optional[int]:
         return None
 
 
+_STANDALONE_ONLINE = False
+_STANDALONE_LOCAL = threading.local()
+
+
+def set_standalone_online(value: bool) -> None:
+    """Mark whether the in-process standalone MCP server is actively serving."""
+    global _STANDALONE_ONLINE
+    _STANDALONE_ONLINE = bool(value)
+
+
+def is_standalone_online() -> bool:
+    """True when running inside a live standalone MCP server or request."""
+    return bool(_STANDALONE_ONLINE or getattr(_STANDALONE_LOCAL, "online", False))
+
+
+@contextlib.contextmanager
+def standalone_context() -> Iterator[None]:
+    """Mark the current thread as handling a live standalone MCP server call."""
+    prev = getattr(_STANDALONE_LOCAL, "online", False)
+    _STANDALONE_LOCAL.online = True
+    try:
+        yield
+    finally:
+        _STANDALONE_LOCAL.online = prev
+
+
 def state() -> Dict[str, Any]:
     """A small snapshot for the tray/CLI; never includes tokens."""
     age = _heartbeat_age()
@@ -290,7 +318,7 @@ def state() -> Dict[str, Any]:
         "workspace": workspace(),
         "remote_control": remote_control_state(),
         "heartbeat_age_sec": age,
-        "online": age is not None and age <= 60,
+        "online": (age is not None and age <= 60) or is_standalone_online(),
         "usage_file": os.environ.get("MESH_USAGE_FILE")
         or os.path.join(control_dir(), "usage.jsonl"),
     }

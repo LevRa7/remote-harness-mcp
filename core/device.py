@@ -845,6 +845,31 @@ def _interface_kind(name: str) -> str:
     return "other"
 
 
+def _iface_is_up(operstate: Any, flags: Any = None, header_line: str = "") -> bool:
+    """Determine whether a POSIX network interface is up.
+
+    Virtual/loopback interfaces on Linux (``lo``, ``tailscale0``, ``tun0``)
+    report ``operstate="UNKNOWN"`` even when active, while their flags list
+    (or ``<...,UP,...>`` bracketed flags in text output) contains ``UP`` or
+    ``LOWER_UP``.
+    """
+    state = str(operstate or "").strip().upper()
+    if state == "UP":
+        return True
+    flag_set = set()
+    if isinstance(flags, (list, tuple, set)):
+        flag_set = {str(f).strip().upper() for f in flags if f}
+    elif header_line:
+        match = re.search(r"<([^>]+)>", header_line)
+        if match:
+            flag_set = {tok.strip().upper() for tok in match.group(1).split(",") if tok.strip()}
+    if "LOWER_UP" in flag_set:
+        return True
+    if state == "DOWN":
+        return False
+    return "UP" in flag_set
+
+
 def _posix_interfaces() -> List[Dict[str, Any]]:
     """Linux and macOS interfaces: ``ip -j`` when it exists, else ``ifconfig -a``.
 
@@ -874,7 +899,7 @@ def _posix_interfaces() -> List[Dict[str, Any]]:
                 interfaces.append({
                     "name": name,
                     "kind": _interface_kind(name),
-                    "up": str(item.get("operstate") or "").lower() == "up",
+                    "up": _iface_is_up(item.get("operstate"), item.get("flags")),
                     "macs": [str(item.get("address") or "")] if item.get("address") else [],
                     "ipv4": ipv4,
                     "ipv6": ipv6[:_MAX_LIST // 4],
@@ -890,8 +915,9 @@ def _posix_interfaces() -> List[Dict[str, Any]]:
     for line in text.splitlines():
         head = re.match(r"^([A-Za-z0-9_.:-]+):?\s", line)
         if head and not line.startswith((" ", "\t")):
+            is_up = _iface_is_up("", header_line=line) if "<" in line and ">" in line else ("UP" in line.upper())
             current = {"name": head.group(1), "kind": _interface_kind(head.group(1)),
-                       "up": "UP" in line.upper(), "macs": [], "ipv4": [], "ipv6": []}
+                       "up": is_up, "macs": [], "ipv4": [], "ipv6": []}
             mac = re.search(r"ether\s+([0-9a-f:]{17})", line, re.I)
             if mac:
                 current["macs"] = [mac.group(1)]
@@ -1782,7 +1808,8 @@ def _storage_fields(root: str) -> Dict[str, Any]:
         usage = shutil.disk_usage(root)
         total_gb = round(usage.total / (1024 ** 3), 2)
         free_gb = round(usage.free / (1024 ** 3), 2)
-        used_pct = round(usage.used / usage.total * 100.0, 1) if usage.total else 0.0
+        used_bytes = max(0, usage.total - usage.free)
+        used_pct = round(used_bytes / usage.total * 100.0, 1) if usage.total else 0.0
     except Exception:
         total_gb = free_gb = used_pct = 0.0
     return {
@@ -2133,10 +2160,48 @@ def _capabilities_termux() -> Dict[str, Any]:
     return _block("local probes", **fields)
 
 
+def _cached_available(name: str, case: str) -> Optional[bool]:
+    """Return cached ``available`` flag for *(name, case)* if fresh, else ``None``."""
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        hit = _CACHE.get((name, case))
+    if hit and hit[0] > now and isinstance(hit[1], dict) and "available" in hit[1]:
+        return bool(hit[1].get("available"))
+    return None
+
+
+def _sync_capabilities_sources(results: Dict[str, Dict[str, Any]]) -> None:
+    """Synchronize ``capabilities.sources.{cameras,microphones}`` with collected blocks."""
+    cap = results.get("capabilities")
+    if not isinstance(cap, dict):
+        return
+    sources = cap.get("sources")
+    if not isinstance(sources, dict):
+        return
+    updated: Optional[Dict[str, Any]] = None
+    for section in ("cameras", "microphones"):
+        block = results.get(section)
+        if isinstance(block, dict) and "available" in block:
+            actual = bool(block.get("available"))
+            if sources.get(section) is None or sources.get(section) != actual:
+                if updated is None:
+                    updated = dict(sources)
+                updated[section] = actual
+    if updated is not None:
+        cap_copy = dict(cap)
+        cap_copy["sources"] = updated
+        results["capabilities"] = cap_copy
+
+
 def _capabilities_windows() -> Dict[str, Any]:
     """Windows: cameras and microphones come from CIM, thermal has no source."""
     fields = _capabilities_common()
-    fields["sources"] = _sources_without_sysfs()
+    sources = _sources_without_sysfs()
+    for section in ("cameras", "microphones"):
+        cached = _cached_available(section, "windows")
+        if cached is not None:
+            sources[section] = cached
+    fields["sources"] = sources
     return _block("local probes", **fields)
 
 
@@ -2306,6 +2371,7 @@ def collect(sections: Optional[Iterable[str]] = None,
     if len(names) == 1 or deadline <= 0.5:
         for name in names:
             results[name] = _collect_one(name, kwargs)
+        _sync_capabilities_sources(results)
         return results
     pool = ThreadPoolExecutor(max_workers=min(6, len(names)),
                               thread_name_prefix="device-collect")
@@ -2322,6 +2388,7 @@ def collect(sections: Optional[Iterable[str]] = None,
                     "timed out after %.1fs" % deadline, source=name)
     finally:
         pool.shutdown(wait=not timed_out)
+    _sync_capabilities_sources(results)
     return results
 
 

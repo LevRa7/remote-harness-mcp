@@ -507,6 +507,17 @@ def _public_release(release: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any
     return {key: value for key, value in release.items() if key != "parsed"}
 
 
+def _compact_release(release: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Minimal release metadata for up-to-date responses (omits notes and assets)."""
+    if not release:
+        return None
+    out: Dict[str, Any] = {}
+    for key in ("tag", "version", "html_url"):
+        if key in release:
+            out[key] = release[key]
+    return out
+
+
 def fetch_latest_release(*, repo: str = REPO, token: str = "",
                          prerelease: bool = False, timeout: float = HTTP_TIMEOUT,
                          etag: str = "") -> Optional[Dict[str, Any]]:
@@ -1395,12 +1406,16 @@ def status(*, config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Local state only: no network, no side effects."""
     settings = config or config_from_env()
     install_dir = str(settings["install_dir"])
+    current = local_version(install_dir)
     state = _read_json(str(settings["state_file"])) or {}
     journal = _read_json(str(settings["journal_file"])) or {}
     latest = state.get("latest") if isinstance(state.get("latest"), dict) else None
+    stale_cache = bool(latest and is_newer(current, latest.get("version")))
+    if stale_cache:
+        latest = None
     return {
         "ok": True,
-        "current": local_version(install_dir),
+        "current": current,
         "install_dir": install_dir,
         "channel": settings["channel"],
         "check_enabled": bool(settings["enabled"]),
@@ -1411,8 +1426,10 @@ def status(*, config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         "last_applied": state.get("last_applied") or "",
         "latest": (latest or {}).get("version") if latest else "",
         "latest_url": (latest or {}).get("html_url") if latest else "",
-        "update_available": state.get("update_available") if isinstance(
-            state.get("update_available"), bool) else None,
+        "update_available": None if stale_cache else (
+            state.get("update_available") if isinstance(
+                state.get("update_available"), bool) else None
+        ),
         "pending_journal": journal.get("state") or "",
         "log_file": str(settings["log_file"]),
     }
@@ -1434,15 +1451,18 @@ def check_for_update(*, config: Optional[Dict[str, Any]] = None, force: bool = F
 
     def cached_result(reason: str, *, extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         latest = state.get("latest") if isinstance(state.get("latest"), dict) else None
+        if latest and is_newer(current, latest.get("version")):
+            latest = None
+        available = bool(latest and is_newer(latest.get("version"), current))
         result = {
             "ok": True,
             "current": current,
             "latest": (latest or {}).get("version") or current,
-            "update_available": bool(latest and is_newer(latest.get("version"), current)),
+            "update_available": available,
             "reason": reason,
             "cached": True,
             "checked_at": state.get("last_check") or "",
-            "release": latest,
+            "release": None,
             "asset": None,
             "channel": settings["channel"],
             "auto": bool(settings["auto"]),
@@ -1453,7 +1473,7 @@ def check_for_update(*, config: Optional[Dict[str, Any]] = None, force: bool = F
             result["asset"] = None if asset is None else {
                 "name": asset["name"], "kind": asset["kind"], "size": asset["size"],
                 "verified": asset["verified"]}
-            result["release"] = _public_release(latest)
+            result["release"] = _public_release(latest) if available else _compact_release(latest)
         if extra:
             result.update(extra)
         return result
@@ -1510,7 +1530,7 @@ def check_for_update(*, config: Optional[Dict[str, Any]] = None, force: bool = F
                   else "up to date",
         "cached": False,
         "checked_at": now_iso(),
-        "release": _public_release(release),
+        "release": _public_release(release) if available else _compact_release(release),
         "asset": None if asset is None else {"name": asset["name"], "kind": asset["kind"],
                                              "size": asset["size"], "verified": asset["verified"]},
         "channel": settings["channel"],

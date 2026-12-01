@@ -17,6 +17,8 @@ def isolated_node_config(tmp_path, monkeypatch):
     machine that runs them.
     """
     monkeypatch.setenv("MESH_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.delenv("MESH_PUBLIC_URL", raising=False)
+    monkeypatch.delenv("MESH_FUNNEL_URL", raising=False)
 
 
 def test_build_url_from_agent_env(monkeypatch):

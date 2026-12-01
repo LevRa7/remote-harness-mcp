@@ -69,6 +69,57 @@ def _known_folder_win32(guid_str: str) -> Optional[str]:
         return None
 
 
+_WSL_MNT_ROOT = "/mnt"
+
+_XDG_DIR_MAP: Tuple[Tuple[str, str], ...] = (
+    ("desktop", "XDG_DESKTOP_DIR"),
+    ("documents", "XDG_DOCUMENTS_DIR"),
+    ("downloads", "XDG_DOWNLOAD_DIR"),
+    ("pictures", "XDG_PICTURES_DIR"),
+    ("videos", "XDG_VIDEOS_DIR"),
+    ("music", "XDG_MUSIC_DIR"),
+)
+
+
+def _xdg_user_dirs(home: str) -> Dict[str, str]:
+    """Parse existing XDG user directories on Linux/WSL2 from env and user-dirs.dirs."""
+    raw: Dict[str, str] = {}
+    config_home = os.environ.get("XDG_CONFIG_HOME") or (os.path.join(home, ".config") if home else "")
+    cfg_path = os.path.join(config_home, "user-dirs.dirs") if config_home else ""
+    if cfg_path and os.path.isfile(cfg_path):
+        try:
+            with open(cfg_path, "r", encoding="utf-8", errors="ignore") as handle:
+                for line in handle:
+                    s = line.strip()
+                    if not s or s.startswith("#") or "=" not in s:
+                        continue
+                    k, v = s.split("=", 1)
+                    k = k.strip()
+                    v = v.strip().strip('"').strip("'")
+                    if v.startswith("$HOME"):
+                        v = home + v[5:]
+                    elif v.startswith("${HOME}"):
+                        v = home + v[7:]
+                    else:
+                        v = os.path.expanduser(v)
+                    if v:
+                        raw[k] = v
+        except OSError:
+            pass
+
+    for _, env_key in _XDG_DIR_MAP:
+        env_val = os.environ.get(env_key)
+        if env_val:
+            raw[env_key] = os.path.expanduser(env_val)
+
+    out: Dict[str, str] = {}
+    for key, env_key in _XDG_DIR_MAP:
+        candidate = raw.get(env_key)
+        if candidate and os.path.isdir(candidate):
+            out[key] = os.path.realpath(candidate)
+    return out
+
+
 def known_folders() -> Dict[str, str]:
     """Return existing user folders (Desktop, Documents, Downloads, OneDrive, Telegram Desktop)."""
     home = os.path.expanduser("~")
@@ -76,8 +127,12 @@ def known_folders() -> Dict[str, str]:
     if home and os.path.isdir(home):
         out["home"] = os.path.realpath(home)
 
+    xdg_dirs = _xdg_user_dirs(home) if not IS_WINDOWS else {}
+
     for key, guid_str, fallback_name in _KNOWN_FOLDER_IDS:
         path = _known_folder_win32(guid_str)
+        if not path and key in xdg_dirs:
+            path = xdg_dirs[key]
         if not path and home:
             candidate = os.path.join(home, fallback_name)
             if os.path.isdir(candidate):
@@ -257,7 +312,7 @@ def _top_level_dirs(root: str, limit: int) -> List[str]:
     try:
         with os.scandir(root) as it:
             for entry in it:
-                if entry.name.lower() in _SKIP_TOP_LEVEL:
+                if entry.name.startswith("$") or entry.name.lower() in _SKIP_TOP_LEVEL:
                     continue
                 try:
                     if entry.is_dir(follow_symlinks=False):
@@ -270,8 +325,11 @@ def _top_level_dirs(root: str, limit: int) -> List[str]:
     return out[:limit]
 
 
-def drives_overview(top_level_limit: int = 30) -> List[Dict[str, Any]]:
-    """Return fixed drives (or POSIX root/home) with free space and 1st-level folders."""
+def drives_overview(
+    top_level_limit: int = 30,
+    include_empty_removable: bool = False,
+) -> List[Dict[str, Any]]:
+    """Return fixed drives (or POSIX root/home + WSL2 /mnt/[a-z]) with free space and 1st-level folders."""
     top_level_limit = max(0, min(100, int(top_level_limit)))
     drives: List[Dict[str, Any]] = []
 
@@ -298,6 +356,8 @@ def drives_overview(top_level_limit: int = 30) -> List[Dict[str, Any]]:
                 if ok and total_b.value > 0:
                     total_gb = round(total_b.value / (1024 ** 3), 2)
                     free_gb = round(free_b.value / (1024 ** 3), 2)
+            if drive_type == 2 and total_gb is None and not include_empty_removable:
+                continue
             drives.append({
                 "root": root,
                 "type": "fixed" if drive_type == 3 else "removable",
@@ -315,6 +375,29 @@ def drives_overview(top_level_limit: int = 30) -> List[Dict[str, Any]]:
                 "root": root,
                 "type": "posix",
                 "top_dirs": _top_level_dirs(root, top_level_limit) if top_level_limit else [],
+            })
+
+    # WSL2 Windows drive mounts (/mnt/c, /mnt/d, ...) when /mnt/c exists
+    if os.path.isdir(os.path.join(_WSL_MNT_ROOT, "c")):
+        for letter in "abcdefghijklmnopqrstuvwxyz":
+            mnt_path = os.path.join(_WSL_MNT_ROOT, letter)
+            if not os.path.isdir(mnt_path):
+                continue
+            total_gb = None
+            free_gb = None
+            try:
+                st = os.statvfs(mnt_path)  # type: ignore[attr-defined]
+                if st.f_blocks > 0:
+                    total_gb = round((st.f_blocks * st.f_frsize) / (1024 ** 3), 2)
+                    free_gb = round((st.f_bavail * st.f_frsize) / (1024 ** 3), 2)
+            except (AttributeError, OSError):
+                pass
+            drives.append({
+                "root": mnt_path,
+                "type": "wsl_mount",
+                "total_gb": total_gb,
+                "free_gb": free_gb,
+                "top_dirs": _top_level_dirs(mnt_path, top_level_limit) if top_level_limit else [],
             })
     return drives
 

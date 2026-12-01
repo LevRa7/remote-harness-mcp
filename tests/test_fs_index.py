@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import os
+import shutil
+import sqlite3
+import time
 
-from core import fs_index, mcp_tools
+from core import control, fs_index, mcp_tools, paths
 
 
 def test_file_index_refresh_and_queries(tmp_path):
@@ -112,3 +115,113 @@ def test_fs_index_mcp_tool_status_and_refresh(tmp_path, monkeypatch):
         assert "error" in refused
     finally:
         mcp_tools.configure(read_only=False)
+def test_conftest_isolates_default_file_index(tmp_path):
+    idx = fs_index.default_index()
+    real_cache_db = os.path.realpath(paths.cache_path("file_index.db"))
+    assert os.path.realpath(idx.db_path) != real_cache_db
+    assert os.path.realpath(idx.db_path).startswith(os.path.realpath(str(tmp_path)))
+
+    custom_db = str(tmp_path / "custom.db")
+    custom_idx = fs_index.FileIndex(db_path=custom_db)
+    assert custom_idx.db_path == custom_db
+
+
+def test_status_and_refresh_prune_missing_roots(tmp_path):
+    alive = tmp_path / "alive"
+    dead = tmp_path / "dead"
+    alive.mkdir()
+    dead.mkdir()
+    (alive / "keep.txt").write_text("ok", encoding="utf-8")
+    (dead / "gone.txt").write_text("bye", encoding="utf-8")
+
+    idx = fs_index.FileIndex(db_path=str(tmp_path / "prune.db"))
+    idx.refresh_root(str(alive))
+    idx.refresh_root(str(dead))
+
+    st_before = idx.status()
+    assert len(st_before["roots"]) == 2
+    assert st_before["total_files"] == 2
+
+    shutil.rmtree(dead)
+    st_after = idx.status()
+    assert st_after["pruned_roots"] == 1
+    assert len(st_after["roots"]) == 1
+    assert os.path.realpath(st_after["roots"][0]["root"]) == os.path.realpath(str(alive))
+    assert st_after["total_files"] == 1
+
+    # Second status call sees nothing left to prune
+    st_again = idx.status()
+    assert st_again["pruned_roots"] == 0
+
+    # Pruning also happens during refresh_root
+    dead2 = tmp_path / "dead2"
+    dead2.mkdir()
+    (dead2 / "temp.txt").write_text("tmp", encoding="utf-8")
+    idx.refresh_root(str(dead2))
+    shutil.rmtree(dead2)
+    idx.refresh_root(str(alive))
+
+    conn = sqlite3.connect(idx.db_path)
+    try:
+        roots = [r[0] for r in conn.execute("SELECT root FROM index_roots").fetchall()]
+    finally:
+        conn.close()
+    assert len(roots) == 1
+    assert os.path.realpath(roots[0]) == os.path.realpath(str(alive))
+
+
+def test_refresh_root_default_uses_live_workspace(tmp_path):
+    ws = tmp_path / "live_ws"
+    ws.mkdir()
+    (ws / "hello.py").write_text("print('hi')\n", encoding="utf-8")
+
+    control.set_workspace(str(ws))
+    assert fs_index.default_workspace_root() == os.path.realpath(str(ws))
+
+    idx = fs_index.FileIndex(db_path=str(tmp_path / "ws_idx.db"))
+    res = idx.refresh_root()
+    assert res["ok"] is True
+    assert os.path.realpath(res["root"]) == os.path.realpath(str(ws))
+    assert res["file_count"] == 1
+
+
+def test_query_reports_stale_index_explicitly(tmp_path):
+    root = tmp_path / "stale_root"
+    root.mkdir()
+    (root / "report.pdf").write_text("pdf", encoding="utf-8")
+
+    idx = fs_index.FileIndex(db_path=str(tmp_path / "stale.db"))
+    idx.refresh_root(str(root))
+
+    # Backdate indexed_at so it exceeds DEFAULT_MAX_AGE_SEC
+    old_ts = time.time() - (fs_index.DEFAULT_MAX_AGE_SEC + 600.0)
+    conn = sqlite3.connect(idx.db_path)
+    try:
+        with conn:
+            conn.execute("UPDATE index_roots SET indexed_at = ?", (old_ts,))
+    finally:
+        conn.close()
+
+    cov = idx.coverage_info(str(root))
+    assert cov["covered"] is True
+    assert cov["fresh"] is False
+    assert cov["stale"] is True
+    assert cov["age_sec"] >= fs_index.DEFAULT_MAX_AGE_SEC
+    assert idx.is_covered(str(root)) is False
+
+    # Default query (auto mode) still returns None so caller falls back to live scan
+    assert idx.query(str(root), "*.pdf") is None
+
+    # report_stale=True returns explicit stale metadata instead of None
+    stale_res = idx.query(str(root), "*.pdf", report_stale=True)
+    assert stale_res is not None
+    assert stale_res["stale"] is True
+    assert stale_res["indexed"] is True
+    assert stale_res["count"] == 0
+    assert stale_res["age_sec"] >= fs_index.DEFAULT_MAX_AGE_SEC
+    assert "stale" in stale_res["note"].lower()
+
+    # Uncovered directory still returns None even with report_stale=True
+    other = tmp_path / "uncovered"
+    other.mkdir()
+    assert idx.query(str(other), "*.pdf", report_stale=True) is None

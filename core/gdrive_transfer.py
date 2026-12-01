@@ -811,6 +811,8 @@ def share_gdrive(
     - ``logout``: revoke and delete the local Google Drive OAuth token.
     """
     act = (action or "upload").strip().lower()
+    if act in ("cleanup", "logout") and not get_token_path().is_file():
+        return {"ok": True, "action": act, "cleaned": 0, "note": "not_authenticated"}
     if act == "logout":
         return gdrive_logout()
     if act == "delete":
@@ -934,6 +936,8 @@ def cleanup_gdrive_transfers(
     ephemeral_only: bool = True,
 ) -> Dict[str, Any]:
     """Delete ephemeral files older than ``max_age_hours`` created by this app in ``folder_name``."""
+    if not get_token_path().is_file():
+        return {"ok": True, "action": "cleanup", "cleaned": 0, "note": "not_authenticated"}
     try:
         access_token, auth_prompt = _AUTH_MANAGER.get_access_token_or_auth_prompt()
         if auth_prompt is not None:
