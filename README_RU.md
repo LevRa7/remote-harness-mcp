@@ -203,6 +203,12 @@ SSID и оба адреса замазаны, остальное пришло и
 
 ---
 
+## 🆕 Что нового в v0.7.6
+
+- **Чистый автопрофиль платформы и динамический `get_orchestration_skill` (`core/mcp_tools.py`)**: `device_control` (Termux) скрыт на не-Android хостах, `screen_capture` скрыт на headless Linux и WSL2 (включая WSLg), а `get_orchestration_skill` динамически убирает разделы отсутствующих в `tools/list` инструментов.
+- **Точная телеметрия и статус standalone-узла (`core/vitals.py`, `core/device.py`, `core/control.py`, `core/server.py`)**: `node_control(action="status")` возвращает `online: true` в standalone-режиме; `mesh_status.workspace`, `system_info.cwd` и `fs_index(action="refresh")` синхронизированы с `node_control(action="cd")`; расчёт диска Linux ext4 согласован с `df` (`used = total - free`); `tailscale0` и `lo` определяются как `up: true` по флагам `ip link`; `capabilities.sources.{cameras,microphones}` на Windows совпадает с фактическими проверками.
+- **Улучшенные поиск, `win_places`, `batch_read` и компактные ответы (`core/fs_index.py`, `core/platforms/windows/places.py`, `core/updater.py`, `core/gdrive_transfer.py`)**: автопрунинг удалённых корней в `fs_index`, явный `stale: true` в `glob_find(use_index="only")`, фильтрация `$`-папок и пустых съёмных дисков на Windows + `/mnt/[a-z]` и XDG-каталоги на WSL2, поддержка `git_status`/`git_diff`/`fs_index(status)` в `batch_read`, отказ от ложного `isError` в `job_output` для `killed`-задач, поле `elapsed_ms` в `screen_capture`, инвалидация устаревшего кэша и компактный ответ `mesh_update(check)`, а также быстрый возврат `not_authenticated` в `share_gdrive(cleanup/logout)` без запуска OAuth Device Flow. Подробнее — в [docs/releases/v0.7.6.md](docs/releases/v0.7.6.md).
+
 ## 🆕 Что нового в v0.7.5
 
 - **Нативное управление рабочим столом Windows (`desktop_input`)**: автоматизация мыши и клавиатуры без внешних зависимостей (`get_cursor`, `move`, `click`, `drag`, `scroll`, Unicode-ввод `type_text` независимо от раскладки, `key_press`), быстрое **UI-дерево Windows UI Automation (`get_tree`)** (~600 мс, JSON кликабельных элементов с координатами без скриншотов) и **батчинг `sequence`/`wait`** (до 25 шагов за один вызов). Блокируется в `MESH_READ_ONLY`, `--no-shell`, `--folder`, `sandbox`, Session 0 и при `MESH_ENABLE_DESKTOP_INPUT=0`; автоматически скрыт на не-Windows узлах.
@@ -617,10 +623,10 @@ https://<имя-вашего-узла>.<ваш-tailnet>.ts.net/sse?token=<ваш
 где не хочется ничего клонировать:
 
 ```powershell
-.\RemoteHarnessMCP-Setup-0.7.5.exe            # открыть визуальный установщик
-.\RemoteHarnessMCP-Setup-0.7.5.exe -Lang ru   # начать на русском
-.\RemoteHarnessMCP-Setup-0.7.5.exe -SelfTest  # самопроверка без окна, печатает JSON
-.\RemoteHarnessMCP-Setup-0.7.5.exe --version  # показать версию
+.\RemoteHarnessMCP-Setup-0.7.6.exe            # открыть визуальный установщик
+.\RemoteHarnessMCP-Setup-0.7.6.exe -Lang ru   # начать на русском
+.\RemoteHarnessMCP-Setup-0.7.6.exe -SelfTest  # самопроверка без окна, печатает JSON
+.\RemoteHarnessMCP-Setup-0.7.6.exe --version  # показать версию
 ```
 
 Внутри него лежат мастер, `install.ps1`, `core/` и `install.sh`; он распаковывает их в

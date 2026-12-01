@@ -288,3 +288,41 @@ def test_unknown_action_lists_the_actions():
     result = mcp_tools.call_tool("node_control", {"action": "reboot"})
     assert "unknown action" in result["error"]
     assert "sandbox" in result["error"]
+
+def test_standalone_server_node_control_status_reports_online(tmp_path, monkeypatch):
+    from core.server import create_mcp_server
+
+    monkeypatch.setenv("MESH_CONTROL_DIR", str(tmp_path / "ctrl"))
+    # No agent.heartbeat exists: outside standalone server context, control.state() is offline.
+    assert control.state()["online"] is False
+
+    server = create_mcp_server()
+    http_status, response = server.handle_jsonrpc({
+        "jsonrpc": "2.0",
+        "id": 101,
+        "method": "tools/call",
+        "params": {"name": "node_control", "arguments": {"action": "status"}},
+    })
+    assert http_status == 200
+    assert response["result"]["isError"] is False
+    payload = json.loads(response["result"]["content"][0]["text"])
+    assert payload["state"]["online"] is True
+    # Context must not leak after the request finishes.
+    assert control.state()["online"] is False
+
+
+def test_workspace_sync_across_node_control_mesh_status_and_system_info(tmp_path, monkeypatch):
+    monkeypatch.setenv("MESH_CONTROL_DIR", str(tmp_path / "ctrl"))
+    target = tmp_path / "synced_repo"
+    target.mkdir()
+    expected = os.path.realpath(str(target))
+
+    cd_res = mcp_tools.call_tool("node_control", {"action": "cd", "path": str(target)})
+    assert "error" not in cd_res
+    assert os.path.realpath(cd_res["workspace"]) == expected
+
+    ms = mcp_tools.call_tool("mesh_status", {})
+    assert os.path.realpath(ms["workspace"]) == expected
+
+    si = mcp_tools.call_tool("system_info", {})
+    assert os.path.realpath(si["cwd"]) == expected

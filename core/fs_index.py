@@ -26,6 +26,19 @@ from core import fs_search, paths
 IS_WINDOWS = os.name == "nt"
 DEFAULT_MAX_AGE_SEC = 3600.0
 DEFAULT_INDEX_MAX_DEPTH = 10
+FS_INDEX_DB_ENV = "MESH_FS_INDEX_DB"
+
+
+def default_workspace_root() -> str:
+    """Return the active workspace root (live ``control.workspace()`` or cwd)."""
+    try:
+        from core import control
+        ws = control.workspace()
+        if ws:
+            return os.path.realpath(ws)
+    except Exception:
+        pass
+    return os.path.realpath(os.getcwd())
 _BATCH_SIZE = 500
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_\u0400-\u04FF]{2,}")
 
@@ -60,7 +73,8 @@ class FileIndex:
     """SQLite-backed file metadata & FTS5 index."""
 
     def __init__(self, db_path: Optional[str] = None) -> None:
-        self.db_path = db_path or paths.cache_path("file_index.db")
+        env_db = (os.environ.get(FS_INDEX_DB_ENV) or "").strip()
+        self.db_path = db_path or env_db or paths.cache_path("file_index.db")
         self._lock = threading.RLock()
         self._bg_lock = threading.Lock()
         self._bg_running = False
@@ -120,9 +134,52 @@ class FileIndex:
                 self._has_fts5 = False
         return bool(self._has_fts5)
 
+    def _prune_missing_roots(
+        self,
+        conn: sqlite3.Connection,
+        has_fts: bool,
+        *,
+        rebuild_fts: bool = True,
+    ) -> List[str]:
+        """Delete indexed roots that no longer exist on disk from SQLite.
+
+        Returns the list of pruned root paths. Never raises on a read-only DB.
+        """
+        rows = conn.execute("SELECT root, root_norm FROM index_roots").fetchall()
+        missing = [(r_root, r_norm) for r_root, r_norm in rows if not os.path.exists(r_root)]
+        if not missing:
+            return []
+        try:
+            for r_root, r_norm in missing:
+                conn.execute("DELETE FROM files WHERE root_norm = ?", (r_norm,))
+                conn.execute("DELETE FROM index_roots WHERE root = ?", (r_root,))
+            if has_fts and rebuild_fts:
+                conn.execute("INSERT INTO files_fts(files_fts) VALUES('rebuild')")
+            return [r_root for r_root, _ in missing]
+        except sqlite3.OperationalError:
+            return []
+
+    def prune_missing_roots(self) -> List[str]:
+        """Remove any indexed roots that no longer exist on disk."""
+        if not os.path.isfile(self.db_path):
+            return []
+        with self._lock:
+            try:
+                conn = self._connect()
+            except Exception:
+                return []
+            try:
+                has_fts = self._ensure_schema(conn)
+                with conn:
+                    return self._prune_missing_roots(conn, has_fts, rebuild_fts=True)
+            except Exception:
+                return []
+            finally:
+                conn.close()
+
     def refresh_root(
         self,
-        root: str,
+        root: Optional[str] = None,
         *,
         max_depth: int = DEFAULT_INDEX_MAX_DEPTH,
         time_budget_ms: Optional[int] = None,
@@ -130,8 +187,11 @@ class FileIndex:
     ) -> Dict[str, Any]:
         """Scan one root directory and update its rows in the SQLite index."""
         t0 = time.monotonic()
+        if root is None or not str(root).strip():
+            root = default_workspace_root()
         real_root = os.path.realpath(root)
         if not os.path.isdir(real_root):
+            self.prune_missing_roots()
             return {"ok": False, "error": "Root directory not found: %s" % real_root}
 
         root_norm = _norm_path(real_root)
@@ -200,6 +260,7 @@ class FileIndex:
             try:
                 has_fts = self._ensure_schema(conn)
                 with conn:
+                    self._prune_missing_roots(conn, has_fts, rebuild_fts=False)
                     conn.execute("DELETE FROM files WHERE root_norm = ?", (root_norm,))
                     for i in range(0, len(rows), _BATCH_SIZE):
                         conn.executemany(
@@ -233,30 +294,65 @@ class FileIndex:
             "elapsed_ms": int((time.monotonic() - t0) * 1000),
         }
 
-    def is_covered(self, base: str, max_age_sec: float = DEFAULT_MAX_AGE_SEC) -> bool:
-        """Return True if ``base`` lies inside a fresh indexed root."""
+    def coverage_info(
+        self,
+        base: str,
+        max_age_sec: float = DEFAULT_MAX_AGE_SEC,
+    ) -> Dict[str, Any]:
+        """Inspect whether ``base`` is covered by an indexed root and if it is stale."""
+        result: Dict[str, Any] = {
+            "covered": False,
+            "fresh": False,
+            "stale": False,
+            "root": None,
+            "age_sec": None,
+        }
         if not os.path.isfile(self.db_path):
-            return False
+            return result
         base_norm = _norm_path(base)
         now = time.time()
         with self._lock:
             try:
                 conn = self._connect()
             except Exception:
-                return False
+                return result
             try:
                 self._ensure_schema(conn)
-                cur = conn.execute("SELECT root_norm, indexed_at FROM index_roots")
-                for root_norm, indexed_at in cur.fetchall():
-                    if max_age_sec > 0 and (now - float(indexed_at)) > max_age_sec:
+                cur = conn.execute(
+                    "SELECT root, root_norm, indexed_at FROM index_roots ORDER BY indexed_at DESC"
+                )
+                best_stale: Optional[Tuple[str, float]] = None
+                for r_root, root_norm, indexed_at in cur.fetchall():
+                    if not (base_norm == root_norm or base_norm.startswith(root_norm.rstrip("\\/") + os.sep)):
                         continue
-                    if base_norm == root_norm or base_norm.startswith(root_norm.rstrip("\\/") + os.sep):
-                        return True
-                return False
+                    age = round(max(0.0, now - float(indexed_at)), 1)
+                    if max_age_sec <= 0 or (now - float(indexed_at)) <= max_age_sec:
+                        return {
+                            "covered": True,
+                            "fresh": True,
+                            "stale": False,
+                            "root": r_root,
+                            "age_sec": age,
+                        }
+                    if best_stale is None:
+                        best_stale = (r_root, age)
+                if best_stale is not None:
+                    return {
+                        "covered": True,
+                        "fresh": False,
+                        "stale": True,
+                        "root": best_stale[0],
+                        "age_sec": best_stale[1],
+                    }
+                return result
             except Exception:
-                return False
+                return result
             finally:
                 conn.close()
+
+    def is_covered(self, base: str, max_age_sec: float = DEFAULT_MAX_AGE_SEC) -> bool:
+        """Return True if ``base`` lies inside a fresh indexed root."""
+        return bool(self.coverage_info(base, max_age_sec=max_age_sec)["fresh"])
 
     def query(
         self,
@@ -266,11 +362,36 @@ class FileIndex:
         max_depth: Optional[int] = None,
         max_results: int = fs_search.GLOB_MAX_RESULTS,
         max_age_sec: float = DEFAULT_MAX_AGE_SEC,
+        report_stale: bool = False,
     ) -> Optional[Dict[str, Any]]:
-        """Query the local SQLite index. Returns ``None`` if ``base`` is not covered."""
+        """Query the local SQLite index. Returns ``None`` if ``base`` is not covered.
+
+        When ``report_stale=True`` and ``base`` is covered only by a stale root
+        (age > ``max_age_sec``), returns an explicit stale-status dict instead of
+        ``None`` so callers such as ``glob_find(use_index='only')`` can distinguish
+        a stale index from an uncovered path.
+        """
         t0 = time.monotonic()
         real_base = os.path.realpath(base)
-        if not self.is_covered(real_base, max_age_sec=max_age_sec):
+        cov = self.coverage_info(real_base, max_age_sec=max_age_sec)
+        if not cov["fresh"]:
+            if report_stale and cov["stale"]:
+                return {
+                    "files": [],
+                    "count": 0,
+                    "truncated": False,
+                    "partial": False,
+                    "backend": "sqlite_fts5" if self._has_fts5 else "sqlite",
+                    "indexed": True,
+                    "stale": True,
+                    "age_sec": cov["age_sec"],
+                    "root": cov["root"],
+                    "note": (
+                        "Local file index is stale for %s (age %.1fs > %.0fs); "
+                        "run fs_index(action='refresh') or retry with use_index='auto' or 'off'."
+                        % (cov["root"] or real_base, cov["age_sec"] or 0.0, max_age_sec)
+                    ),
+                }
             return None
 
         base_norm = _norm_path(real_base)
@@ -367,20 +488,26 @@ class FileIndex:
         }
 
     def status(self) -> Dict[str, Any]:
-        """Return current index state without modifying the database."""
+        """Return current index state, pruning roots that no longer exist on disk."""
         exists = os.path.isfile(self.db_path)
         roots_out: List[Dict[str, Any]] = []
         total_files = 0
+        pruned_roots = 0
         if exists:
             with self._lock:
                 try:
                     conn = self._connect()
                     try:
-                        self._ensure_schema(conn)
+                        has_fts = self._ensure_schema(conn)
+                        with conn:
+                            pruned = self._prune_missing_roots(conn, has_fts, rebuild_fts=True)
+                            pruned_roots = len(pruned)
                         rows = conn.execute(
                             "SELECT root, indexed_at, file_count, complete FROM index_roots ORDER BY indexed_at DESC"
                         ).fetchall()
                         for r_root, r_at, r_cnt, r_comp in rows:
+                            if not os.path.exists(r_root):
+                                continue
                             total_files += int(r_cnt)
                             roots_out.append({
                                 "root": r_root,
@@ -404,11 +531,13 @@ class FileIndex:
             "has_fts5": self._has_fts5,
             "bg_running": self._bg_running,
             "total_files": total_files,
+            "pruned_roots": pruned_roots,
             "roots": roots_out,
         }
 
-    def start_background_refresh(self, roots: Sequence[str]) -> bool:
+    def start_background_refresh(self, roots: Optional[Sequence[str]] = None) -> bool:
         """Trigger a non-blocking daemon refresh of ``roots`` if none is active."""
+        target_roots = [r for r in (roots or []) if str(r).strip()] or [default_workspace_root()]
         with self._bg_lock:
             if self._bg_running:
                 return False
@@ -416,7 +545,8 @@ class FileIndex:
 
         def _worker() -> None:
             try:
-                for root in roots:
+                self.prune_missing_roots()
+                for root in target_roots:
                     if os.path.isdir(root):
                         self.refresh_root(root)
             finally:
@@ -434,7 +564,8 @@ _DEFAULT_LOCK = threading.Lock()
 
 def default_index() -> FileIndex:
     global _DEFAULT_INDEX
+    env_db = (os.environ.get(FS_INDEX_DB_ENV) or "").strip()
     with _DEFAULT_LOCK:
-        if _DEFAULT_INDEX is None:
+        if _DEFAULT_INDEX is None or (env_db and _DEFAULT_INDEX.db_path != env_db):
             _DEFAULT_INDEX = FileIndex()
         return _DEFAULT_INDEX

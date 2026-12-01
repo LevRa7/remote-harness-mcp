@@ -408,3 +408,39 @@ def test_mesh_enable_shell_zero_blocks_shell_tools(tmp_path, monkeypatch):
     (tmp_path / "ok.txt").write_text("hello\n", encoding="utf-8")
     r = mcp_tools.call_tool("read_file", {"path": "ok.txt"})
     assert "error" not in r and "hello" in r["stdout"]
+
+def test_autoprofile_hides_device_control_on_desktop_and_screen_capture_on_headless_linux(monkeypatch):
+    monkeypatch.delenv("MESH_TOOLSETS", raising=False)
+    monkeypatch.delenv("MESH_DEVICE", raising=False)
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+
+    # Non-Android desktop hides device_control alongside device_messages & device_capture
+    win_names = {t["name"] for t in mcp_tools.list_tools(is_android=False, is_windows=True, device_enabled=False)}
+    assert "device_control" not in win_names
+    assert "device_messages" not in win_names
+    assert "device_capture" not in win_names
+    assert "device_info" in win_names
+    assert "screen_capture" in win_names
+    assert "desktop_input" in win_names
+
+    # Android keeps device_control
+    android_names = {t["name"] for t in mcp_tools.list_tools(is_android=True, is_windows=False, device_enabled=False)}
+    assert "device_control" in android_names
+    assert "desktop_input" not in android_names
+
+    # Headless Linux/WSL2 (no DISPLAY / WAYLAND_DISPLAY) hides screen_capture
+    headless_names = {t["name"] for t in mcp_tools.list_tools(is_android=False, is_windows=False, device_enabled=False)}
+    assert "screen_capture" not in headless_names
+    assert "desktop_input" not in headless_names
+    assert "device_control" not in headless_names
+
+    # Linux with DISPLAY or WAYLAND_DISPLAY exposes screen_capture
+    monkeypatch.setenv("DISPLAY", ":0")
+    x11_names = {t["name"] for t in mcp_tools.list_tools(is_android=False, is_windows=False, device_enabled=False)}
+    assert "screen_capture" in x11_names
+
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    wayland_names = {t["name"] for t in mcp_tools.list_tools(is_android=False, is_windows=False, device_enabled=False)}
+    assert "screen_capture" in wayland_names

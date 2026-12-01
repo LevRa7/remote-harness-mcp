@@ -1089,3 +1089,63 @@ def test_the_updater_itself_does_not_paint_windows():
     assert flags == (0x08000000 if os.name == "nt" else 0)
     source = (REPO / "core" / "updater.py").read_text(encoding="utf-8")
     assert "creationflags=_no_window_flags()" in source
+
+def test_stale_cached_latest_is_invalidated_when_current_is_newer(settings, monkeypatch):
+    monkeypatch.setenv("MESH_UPDATE_LOCAL_VERSION", "0.7.5")
+    state_path = Path(settings["config"]["state_file"])
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(json.dumps({
+        "last_check": "2026-01-01T00:00:00Z",
+        "last_check_epoch": 9999999999.0,
+        "latest": {
+            "tag": "v0.6.0",
+            "version": "0.6.0",
+            "html_url": "https://github.com/owner/repo/releases/tag/v0.6.0",
+            "notes": "old notes",
+            "assets": [{"name": "mesh-payload-0.6.0.zip", "size": 10}],
+        },
+        "update_available": True,
+    }), encoding="utf-8")
+
+    st = updater.status(config=settings["config"])
+    assert st["current"] == "0.7.5"
+    assert st["latest"] == ""
+    assert st["latest_url"] == ""
+    assert st["update_available"] is None
+
+    chk = updater.check_for_update(config=settings["config"], offline=True)
+    assert chk["ok"] is True
+    assert chk["current"] == "0.7.5"
+    assert chk["latest"] == "0.7.5"
+    assert chk["update_available"] is False
+    assert chk["release"] is None
+
+
+def test_check_returns_compact_release_when_up_to_date_and_full_when_update_available(settings, monkeypatch):
+    # Up-to-date: release must be compact (no notes, no assets)
+    same_release, _ = staged_release(settings, version="0.2.6")
+    same_release["notes"] = "HUGE " * 500
+    monkeypatch.setattr(updater, "fetch_latest_release", lambda **kwargs: same_release)
+
+    live_same = updater.check_for_update(config=settings["config"], force=True)
+    assert live_same["update_available"] is False
+    assert set(live_same["release"].keys()) == {"tag", "version", "html_url"}
+    assert "notes" not in live_same["release"]
+    assert "assets" not in live_same["release"]
+
+    cached_same = updater.check_for_update(config=settings["config"], force=False)
+    assert cached_same["cached"] is True
+    assert cached_same["update_available"] is False
+    assert set(cached_same["release"].keys()) == {"tag", "version", "html_url"}
+    assert "notes" not in cached_same["release"]
+    assert "assets" not in cached_same["release"]
+
+    # Newer release available: full release metadata (including notes and assets) is preserved
+    newer_release, _ = staged_release(settings, version="0.3.0")
+    newer_release["notes"] = "Important release notes"
+    monkeypatch.setattr(updater, "fetch_latest_release", lambda **kwargs: newer_release)
+
+    live_newer = updater.check_for_update(config=settings["config"], force=True)
+    assert live_newer["update_available"] is True
+    assert live_newer["release"]["notes"] == "Important release notes"
+    assert isinstance(live_newer["release"]["assets"], list) and live_newer["release"]["assets"]

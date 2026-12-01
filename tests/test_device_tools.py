@@ -1630,3 +1630,97 @@ def test_run_job_off_a_phone_never_touches_the_wake_lock(job_tools):
     listing = mcp_tools.call_tool("job_list", {})
     entry = next(job for job in listing["jobs"] if job["job_id"] == started["job_id"])
     assert entry["wake_lock"] is False
+
+
+def test_posix_interfaces_tailscale_and_lo_unknown_operstate_are_up(monkeypatch):
+    payload = [
+        {
+            "ifname": "lo",
+            "flags": ["LOOPBACK", "UP", "LOWER_UP"],
+            "operstate": "UNKNOWN",
+            "addr_info": [{"family": "inet", "local": "127.0.0.1", "prefixlen": 8}],
+        },
+        {
+            "ifname": "tailscale0",
+            "flags": ["POINTOPOINT", "MULTICAST", "NOARP", "UP", "LOWER_UP"],
+            "operstate": "UNKNOWN",
+            "addr_info": [{"family": "inet", "local": "100.64.0.1", "prefixlen": 32}],
+        },
+        {
+            "ifname": "eth0",
+            "flags": ["BROADCAST", "MULTICAST", "UP", "LOWER_UP"],
+            "operstate": "UP",
+            "addr_info": [{"family": "inet", "local": "192.168.1.10", "prefixlen": 24}],
+        },
+        {
+            "ifname": "eth1",
+            "flags": ["NO-CARRIER", "BROADCAST", "MULTICAST", "UP"],
+            "operstate": "DOWN",
+            "addr_info": [],
+        },
+        {
+            "ifname": "eth2",
+            "flags": ["BROADCAST", "MULTICAST"],
+            "operstate": "DOWN",
+            "addr_info": [],
+        },
+    ]
+    monkeypatch.setattr(real_device, "_which", lambda name: "/sbin/ip" if name == "ip" else None)
+    monkeypatch.setattr(real_device, "_run", lambda argv, timeout=4.0: (0, json.dumps(payload)))
+
+    ifaces = {item["name"]: item for item in real_device._posix_interfaces()}
+    assert ifaces["lo"]["up"] is True
+    assert ifaces["tailscale0"]["up"] is True
+    assert ifaces["eth0"]["up"] is True
+    assert ifaces["eth1"]["up"] is False
+    assert ifaces["eth2"]["up"] is False
+
+    assert real_device._iface_is_up("UNKNOWN", header_line="3: tailscale0: <POINTOPOINT,MULTICAST,NOARP,UP,LOWER_UP> mtu 1280") is True
+    assert real_device._iface_is_up("UNKNOWN", header_line="1: lo: <LOOPBACK,UP> mtu 65536") is True
+    assert real_device._iface_is_up("DOWN", header_line="2: eth2: <BROADCAST,MULTICAST> mtu 1500") is False
+
+
+def test_windows_capabilities_syncs_cameras_and_microphones(monkeypatch):
+    real_device.clear_cache()
+    monkeypatch.setattr(real_device, "scenario", lambda: "windows")
+    monkeypatch.setattr(real_device, "_battery_present", lambda: True)
+    monkeypatch.setitem(
+        real_device._SECTION_IMPL["cameras"],
+        "windows",
+        lambda: {"available": True, "source": "fake", "cameras": [{"id": 0, "name": "Cam"}], "count": 1},
+    )
+    monkeypatch.setitem(
+        real_device._SECTION_IMPL["microphones"],
+        "windows",
+        lambda: {"available": True, "source": "fake", "microphones": [{"name": "Mic", "kind": "input"}], "count": 1},
+    )
+
+    blocks = real_device.collect(["cameras", "microphones", "capabilities"], fresh=True)
+    assert blocks["cameras"]["available"] is True
+    assert blocks["microphones"]["available"] is True
+    assert blocks["capabilities"]["sources"]["cameras"] is True
+    assert blocks["capabilities"]["sources"]["microphones"] is True
+
+    # Also verify cached follow-up capabilities-only call reflects False when unavailable
+    monkeypatch.setitem(
+        real_device._SECTION_IMPL["cameras"],
+        "windows",
+        lambda: {"available": False, "source": "fake", "reason": "none"},
+    )
+    blocks2 = real_device.collect(["cameras", "capabilities"], fresh=True)
+    assert blocks2["capabilities"]["sources"]["cameras"] is False
+    real_device.clear_cache()
+
+
+def test_storage_fields_uses_total_minus_free_formula(monkeypatch):
+    gib = 1024 ** 3
+    fake_usage = types.SimpleNamespace(
+        total=int(970.0 * gib),
+        used=int(6.9 * gib),
+        free=int(911.8 * gib),
+    )
+    monkeypatch.setattr(real_device.shutil, "disk_usage", lambda root: fake_usage)
+    fields = real_device._storage_fields("/")
+    assert fields["total_gb"] == 970.0
+    assert fields["free_gb"] == 911.8
+    assert fields["used_pct"] == 6.0

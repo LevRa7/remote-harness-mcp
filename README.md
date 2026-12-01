@@ -203,6 +203,12 @@ Every answer was produced by `system_vitals`, `device_info`, `device_capture` an
 
 ---
 
+## 🆕 What's new in v0.7.6
+
+- **Cleaner platform auto-profile & dynamic orchestration skill (`core/mcp_tools.py`)**: `device_control` (Termux-only) is now hidden on non-Android hosts, `screen_capture` is hidden on headless Linux and WSL2 (including WSLg), and `get_orchestration_skill` dynamically omits sections for tools absent from `tools/list`.
+- **Consistent telemetry & standalone node state (`core/vitals.py`, `core/device.py`, `core/control.py`, `core/server.py`)**: `node_control(action="status")` reports `online: true` in standalone mode; `mesh_status.workspace`, `system_info.cwd`, and `fs_index(action="refresh")` stay synced with `node_control(action="cd")`; Linux ext4 disk usage matches `df` (`used = total - free`); `tailscale0` and `lo` report `up: true` from `ip link` flags; Windows `capabilities.sources.{cameras,microphones}` matches live hardware probes.
+- **Smarter search, `win_places`, `batch_read` & compact updates (`core/fs_index.py`, `core/platforms/windows/places.py`, `core/updater.py`, `core/gdrive_transfer.py`)**: automatic pruning of deleted roots in `fs_index`, explicit `stale: true` in `glob_find(use_index="only")`, `$`-folder and empty-drive filtering on Windows + `/mnt/[a-z]` & XDG dirs on WSL2, `git_status`/`git_diff`/`fs_index(status)` added to `batch_read`, `job_output` no longer marks `killed` jobs as `isError`, `screen_capture` reports `elapsed_ms`, `mesh_update(check)` invalidates stale version cache and trims payload when up to date, and `share_gdrive(cleanup/logout)` skips OAuth Device Flow when no token exists. See [docs/releases/v0.7.6.md](docs/releases/v0.7.6.md).
+
 ## 🆕 What's new in v0.7.5
 
 - **Native Windows desktop control (`desktop_input`)**: zero-dependency mouse/keyboard automation (`get_cursor`, `move`, `click`, `drag`, `scroll`, `type_text` with layout-independent Unicode, `key_press`), plus fast **Windows UI Automation (`get_tree`)** (~600 ms JSON of clickable elements with coordinates — no screenshots needed) and **`sequence`/`wait` batching** (up to 25 steps per call). Guarded by `MESH_READ_ONLY`, `--no-shell`, `--folder`, `sandbox`, Session 0, and `MESH_ENABLE_DESKTOP_INPUT=0`; hidden automatically on non-Windows nodes.
@@ -574,10 +580,10 @@ The release also ships a single compiled installer, for machines where you would
 not clone or download anything else — `RemoteHarnessMCP-Setup-<version>.exe`:
 
 ```powershell
-.\RemoteHarnessMCP-Setup-0.7.5.exe            # open the visual installer
-.\RemoteHarnessMCP-Setup-0.7.5.exe -Lang ru   # start in Russian
-.\RemoteHarnessMCP-Setup-0.7.5.exe -SelfTest  # headless self-check, prints JSON
-.\RemoteHarnessMCP-Setup-0.7.5.exe --version  # print the version
+.\RemoteHarnessMCP-Setup-0.7.6.exe            # open the visual installer
+.\RemoteHarnessMCP-Setup-0.7.6.exe -Lang ru   # start in Russian
+.\RemoteHarnessMCP-Setup-0.7.6.exe -SelfTest  # headless self-check, prints JSON
+.\RemoteHarnessMCP-Setup-0.7.6.exe --version  # print the version
 ```
 
 It carries the wizard, `install.ps1`, `core/` and `install.sh` inside itself, unpacks them

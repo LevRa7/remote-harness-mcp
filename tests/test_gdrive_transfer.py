@@ -162,3 +162,21 @@ def test_share_gdrive_registered_in_mcp_surface():
     assert "share_gdrive" in mcp_tools.TOOLSET_GROUPS["web"]
     assert "share_gdrive" in mcp_tools._HANDLERS
     assert "share_gdrive" in mcp_tools.TOOL_ANNOTATIONS
+
+
+def test_cleanup_without_token_skips_device_flow(_isolated_config_dir):
+    assert not gt.get_token_path().exists()
+    with mock.patch.object(gt, "_http_form_post") as m_post:
+        res = mcp_tools.call_tool("share_gdrive", {"action": "cleanup"})
+    assert res == {"ok": True, "action": "cleanup", "cleaned": 0, "note": "not_authenticated"}
+    assert m_post.call_count == 0
+    assert gt._AUTH_MANAGER._pending is None
+
+
+def test_logout_without_token_skips_device_flow(_isolated_config_dir):
+    assert not gt.get_token_path().exists()
+    with mock.patch.object(gt, "_http_form_post") as m_post:
+        res = mcp_tools.call_tool("share_gdrive", {"action": "logout"})
+    assert res == {"ok": True, "action": "logout", "cleaned": 0, "note": "not_authenticated"}
+    assert m_post.call_count == 0
+    assert gt._AUTH_MANAGER._pending is None

@@ -885,12 +885,67 @@ def _skill_path() -> str:
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "skills", "orchestrator.md")
 
 
+_SKILL_GATED_TOOLS: Tuple[str, ...] = (
+    "system_change",
+    "screen_capture",
+    "device_control",
+    "device_capture",
+    "device_messages",
+)
+
+
+def _filter_orchestration_skill(
+    content: str,
+    active_tools: Optional[FrozenSet[str]] = None,
+) -> str:
+    """Hide sections/bullets referencing tools absent from the active tools/list."""
+    if active_tools is None:
+        active_tools = frozenset(spec.get("name", "") for spec in list_tools())
+    sections = re.split(r"(?m)(?=^## )", content)
+    kept_sections: List[str] = []
+    device_tools = {"device_info", "device_control", "device_capture", "device_messages"}
+    for sec in sections:
+        first_line = sec.lstrip().splitlines()[0] if sec.strip() else ""
+        if first_line.startswith("## Goal") and "goal" not in active_tools:
+            continue
+        if first_line.startswith("## Node Settings") and "node_control" not in active_tools:
+            continue
+        if first_line.startswith("## Device Tools") and not (active_tools & device_tools):
+            continue
+
+        lines = sec.splitlines(keepends=True)
+        items: List[List[str]] = []
+        for line in lines:
+            if re.match(r"^(?:\s*[-*]\s+|\s*\d+\.\s+|#)", line) or not line.strip():
+                items.append([line])
+            elif items:
+                items[-1].append(line)
+            else:
+                items.append([line])
+
+        filtered_lines: List[str] = []
+        for item in items:
+            block = "".join(item)
+            mentioned = [
+                t for t in _SKILL_GATED_TOOLS
+                if ("`%s`" % t) in block or ("`%s(" % t) in block
+            ]
+            if mentioned and all(t not in active_tools for t in mentioned):
+                continue
+            filtered_lines.append(block)
+        kept_sections.append("".join(filtered_lines))
+
+    merged = "".join(kept_sections)
+    merged = re.sub(r"\n{3,}", "\n\n", merged)
+    return merged.strip() + "\n"
+
+
 def _load_orchestration_skill() -> str:
     try:
         with open(_skill_path(), "r", encoding="utf-8") as handle:
             content = handle.read()
         if content.strip():
-            return content
+            return _filter_orchestration_skill(content)
     except Exception:
         pass
     return (
@@ -987,7 +1042,7 @@ def _tool_mesh_status(args: Dict[str, Any]) -> Dict[str, Any]:
         "agent_pid": agent_pid,
         "checked_at": now.isoformat(timespec="seconds"),
         "node_utc_offset": now.strftime("%z"),
-        "workspace": _WORKSPACE,
+        "workspace": _current_workspace(),
         "pid_namespace": os.uname().nodename if hasattr(os, "uname") else hostname,
     }
     if uptime_s is not None:
@@ -1463,7 +1518,7 @@ def _tool_system_info(args: Dict[str, Any]) -> Dict[str, Any]:
         "python": platform.python_version(),
         "user": os.environ.get("USER") or os.environ.get("USERNAME") or "",
         "home": os.path.expanduser("~"),
-        "cwd": os.getcwd(),
+        "cwd": _current_workspace(),
         "shell": os.environ.get("SHELL") or (os.environ.get("COMSPEC") if system == "Windows" else ""),
         # The shell bash_exec / run_job really use: PowerShell (or cmd.exe) on
         # Windows, never bash unless the operator asked for it, so the commands
@@ -1619,13 +1674,21 @@ def _tool_screen_capture(args: Dict[str, Any]) -> Dict[str, Any]:
     Android sandbox. Every platform answers, but only the one with a framebuffer
     returns an image; the others say why.
     """
+    t0 = time.monotonic()
     backend = platforms.backend()
     try:
         data = backend.screenshot_png()
     except Exception as exc:  # pragma: no cover - defensive
-        return {"available": False, "scenario": backend.scenario, "reason": str(exc)}
+        return {
+            "available": False,
+            "scenario": backend.scenario,
+            "reason": str(exc),
+            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+        }
     if not data:
-        return _no_screen_answer(backend)
+        answer = _no_screen_answer(backend)
+        answer["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
+        return answer
 
     fmt = str(args.get("format") or "png").strip().lower()
     if fmt == "jpg":
@@ -1705,6 +1768,7 @@ def _tool_screen_capture(args: Dict[str, Any]) -> Dict[str, Any]:
     }
     if _parse_bool(args.get("upload_gdrive")) and _gdrive_transfer is not None:
         out["gdrive"] = _gdrive_transfer.share_gdrive(action="upload", path=target)
+    out["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
     return out
 
 
@@ -2777,6 +2841,7 @@ def _tool_glob_find(args: Dict[str, Any]) -> Dict[str, Any]:
                     pattern,
                     max_depth=max_depth,
                     max_results=max_results,
+                    report_stale=(use_index == "only"),
                 )
                 if idx_res is not None:
                     return idx_res
@@ -2839,6 +2904,9 @@ _BATCH_READ_ALLOWED = frozenset({
     "grep_search",
     "glob_find",
     "win_places",
+    "git_status",
+    "git_diff",
+    "fs_index",
     "job_list",
     "job_output",
 })
@@ -2898,6 +2966,16 @@ def _tool_batch_read(args: Dict[str, Any]) -> Dict[str, Any]:
                 continue
             else:
                 op_args = dict(op_args)
+
+            if tool_name == "fs_index":
+                fs_action = str(op_args.get("action") or "status").strip().lower()
+                if fs_action != "status":
+                    parsed_ops.append((
+                        idx, op_id, tool_name, None,
+                        "fs_index action '%s' is not allowed inside batch_read (only action='status')" % fs_action,
+                    ))
+                    continue
+                op_args["action"] = "status"
 
             # Never let one job_output stall the batch; cap search budgets to batch budget.
             if tool_name == "job_output":
@@ -3283,7 +3361,7 @@ def _tool_fs_index(args: Dict[str, Any]) -> Dict[str, Any]:
         if isinstance(raw_roots, list) and raw_roots:
             roots = [_resolve(str(r)) for r in raw_roots if str(r).strip()]
         else:
-            roots = [_WORKSPACE]
+            roots = [_current_workspace()]
 
         if action == "refresh":
             background = True if args.get("background") is None else _parse_bool(args.get("background"))
@@ -5187,8 +5265,9 @@ TOOLSET_GROUPS: Dict[str, FrozenSet[str]] = {
     "admin": frozenset({"mesh_update", "node_control", "schedule", "goal"}),
 }
 
-_PHONE_ONLY_TOOLS: FrozenSet[str] = frozenset({"device_messages", "device_capture"})
+_PHONE_ONLY_TOOLS: FrozenSet[str] = frozenset({"device_control", "device_messages", "device_capture"})
 _WINDOWS_ONLY_TOOLS: FrozenSet[str] = frozenset({"desktop_input"})
+_DISPLAY_REQUIRED_TOOLS: FrozenSet[str] = frozenset({"screen_capture"})
 
 
 def _is_android_platform() -> bool:
@@ -5201,6 +5280,31 @@ def _is_android_platform() -> bool:
     except OSError:
         pass
     return False
+
+
+def _has_display(*, is_windows: Optional[bool] = None, is_android: Optional[bool] = None) -> bool:
+    """Return True when the host likely has a capturable graphical display."""
+    import sys as _sys
+    windows = (os.name == "nt") if is_windows is None else bool(is_windows)
+    if windows:
+        return True
+    if _sys.platform == "darwin" and is_windows is None:
+        return True
+    android = _is_android_platform() if is_android is None else bool(is_android)
+    if android:
+        return False
+    if os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"):
+        return False
+    try:
+        rel = platform.release().lower()
+        if "microsoft" in rel or "wsl" in rel:
+            return False
+    except Exception:
+        pass
+    return bool(
+        (os.environ.get("DISPLAY") or "").strip()
+        or (os.environ.get("WAYLAND_DISPLAY") or "").strip()
+    )
 
 
 def parse_toolsets(raw: Any = None) -> Optional[FrozenSet[str]]:
@@ -5223,6 +5327,7 @@ def list_tools(
     *,
     is_android: Optional[bool] = None,
     is_windows: Optional[bool] = None,
+    has_display: Optional[bool] = None,
     device_enabled: Optional[bool] = None,
     include_extended: bool = True,
 ) -> List[Dict[str, Any]]:
@@ -5237,10 +5342,12 @@ def list_tools(
             allowed_names.update(TOOLSET_GROUPS.get(group, ()))
         return [spec for spec in pool if spec.get("name") in allowed_names]
 
-    # Auto-profile: hide phone-only tools on non-Android nodes (unless MESH_DEVICE=1)
-    # and hide Windows-only tools (desktop_input) on non-Windows hosts.
+    # Auto-profile: hide phone-only tools on non-Android nodes (unless MESH_DEVICE=1),
+    # hide Windows-only tools (desktop_input) on non-Windows hosts, and hide
+    # screen_capture on headless Linux/WSL2 without DISPLAY/WAYLAND_DISPLAY.
     android = _is_android_platform() if is_android is None else bool(is_android)
     windows = (os.name == "nt") if is_windows is None else bool(is_windows)
+    display = _has_display(is_windows=windows, is_android=android) if has_display is None else bool(has_display)
     if device_enabled is None:
         env_dev = os.environ.get("MESH_DEVICE")
         dev_forced = (_DEVICE_ENABLED is True) or (
@@ -5254,6 +5361,8 @@ def list_tools(
         hidden.update(_PHONE_ONLY_TOOLS)
     if not windows:
         hidden.update(_WINDOWS_ONLY_TOOLS)
+    if not display:
+        hidden.update(_DISPLAY_REQUIRED_TOOLS)
     if not hidden:
         return list(pool)
     return [spec for spec in pool if spec.get("name") not in hidden]
