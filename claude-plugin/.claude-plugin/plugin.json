@@ -1,0 +1,11 @@
+{
+  "name": "remote-harness-mcp",
+  "description": "Orchestration rules for driving a Remote Harness MCP node (shell, files, jobs, timers, device tools) from Claude. Connect the node itself as an MCP connector with the link its installer prints.",
+  "author": {
+    "name": "LevRa7"
+  },
+  "homepage": "https://github.com/LevRa7/remote-harness-mcp",
+  "repository": "https://github.com/LevRa7/remote-harness-mcp",
+  "license": "MIT",
+  "keywords": ["mcp", "remote", "automation", "orchestration"]
+}
