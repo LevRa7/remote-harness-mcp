@@ -5,6 +5,17 @@
 
 [English](README.md) | [🇷🇺 Русская версия](README_RU.md)
 
+> [!IMPORTANT]
+> **Устарело / снято с поддержки.** Легаси-npm-пакет `remote-harness-mcp`
+> больше не сопровождается. Используйте **собственную (self-hosted) установку**
+> либо автономный преемник
+> [`LevRa7/remote-harness-mcp-rs`](https://github.com/LevRa7/remote-harness-mcp-rs).
+> Подробности — в [SECURITY.md](SECURITY.md): модель угроз и устранение
+> **GHSA-6j9r-p7q3-pvv7** / **MAL-2026-20962** (CWE-506). CLI больше не
+> скачивает и не выполняет удалённый установщик: неизвестные аргументы печатают
+> справку и завершаются кодом `1`, а `install` запускает только локальный
+> вложенный скрипт.
+
 ---
 
 ## 💡 Идея
@@ -202,6 +213,10 @@ SSID и оба адреса замазаны, остальное пришло и
 | 🆓 **Бесплатно и открыто** | Лицензия MIT, работает на бесплатном тарифе Gemini. |
 
 ---
+
+## 🆕 Что нового в v0.7.7
+
+- **Ужесточение цепочки поставки: ни одного чужого хоста, никакой тихой загрузки кода (`tests/test_security_no_hardcoded_host.py`, `bin/cli.js`, `core/domain.py`)**: операторские хосты шлюза больше не могут появиться в `bin/`, `core/`, `npm/`, установщиках, `deploy_gateway.sh`, `gateway.py` или `package.json` — новый тест обходит все эти пути и падает на `racknerd-5a24bf9`, `merino-carob.ts.net` или `smart-server.online`. `core/domain.py` сохраняет `DEFAULT_PUBLIC_BASE_URL = ""`, поэтому ненастроенный узел не стучится на чужой хост (CWE-506 / MAL-2026-20962). `bin/cli.js` больше не импортирует `http`/`https` и не содержит `INSTALLER_BASE`, `launchRemoteInstaller`, `downloadInstaller`, `| bash` или `| iex`; неизвестный флаг печатает справку и завершается с кодом 1 вместо загрузки удалённого кода. Примеры в документации заменены на заглушки `<your-gateway-domain>` / `<your-vps-host>`. Подробнее — в [docs/releases/v0.7.7.md](docs/releases/v0.7.7.md).
 
 ## 🆕 Что нового в v0.7.6
 
@@ -623,10 +638,10 @@ https://<имя-вашего-узла>.<ваш-tailnet>.ts.net/sse?token=<ваш
 где не хочется ничего клонировать:
 
 ```powershell
-.\RemoteHarnessMCP-Setup-0.7.6.exe            # открыть визуальный установщик
-.\RemoteHarnessMCP-Setup-0.7.6.exe -Lang ru   # начать на русском
-.\RemoteHarnessMCP-Setup-0.7.6.exe -SelfTest  # самопроверка без окна, печатает JSON
-.\RemoteHarnessMCP-Setup-0.7.6.exe --version  # показать версию
+.\RemoteHarnessMCP-Setup-0.7.7.exe            # открыть визуальный установщик
+.\RemoteHarnessMCP-Setup-0.7.7.exe -Lang ru   # начать на русском
+.\RemoteHarnessMCP-Setup-0.7.7.exe -SelfTest  # самопроверка без окна, печатает JSON
+.\RemoteHarnessMCP-Setup-0.7.7.exe --version  # показать версию
 ```
 
 Внутри него лежат мастер, `install.ps1`, `core/` и `install.sh`; он распаковывает их в

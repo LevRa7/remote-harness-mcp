@@ -1,7 +1,7 @@
 # Подключение Remote Harness MCP к ChatGPT
 
 Инструкция для страницы **ChatGPT → Plugins → Add custom MCP server**.
-Рассчитана на узел `matebook16` и шлюз `racknerd-5a24bf9.merino-carob.ts.net`;
+Рассчитана на узел `matebook16` и шлюз `<your-gateway-domain>`;
 для другого узла подставьте своё имя и свой `lk_…`.
 
 ## 0. Что понадобится
@@ -12,7 +12,7 @@
 - URL для ChatGPT собирается **не** как `/sse`, а как `/mcp`:
 
 ```text
-https://racknerd-5a24bf9.merino-carob.ts.net/mcp?user=matebook16&token=lk_…
+https://<your-gateway-domain>/mcp?user=matebook16&token=lk_…
 ```
 
 `/sse` — транспорт для Gemini; ChatGPT подключается по Streamable HTTP, поэтому
@@ -33,7 +33,7 @@ https://racknerd-5a24bf9.merino-carob.ts.net/mcp?user=matebook16&token=lk_…
 | **Name** | `MateBook16` (или `Remote Harness MCP`). Имя видно в списке плагинов. |
 | **Description (optional)** | `Удалённое управление ПК MateBook16: файлы, команды, задания.` |
 | **Connection** | **Server URL** (не `Tunnel`). |
-| **Server URL** | `https://racknerd-5a24bf9.merino-carob.ts.net/mcp?user=matebook16&token=lk_…` |
+| **Server URL** | `https://<your-gateway-domain>/mcp?user=matebook16&token=lk_…` |
 | **Authentication** | **No authentication / None**, если такой пункт есть. Ссылка уже содержит `lk_…`, и шлюз проверяет её на каждом запросе. Если в списке только `OAuth` — см. §3. |
 | **Advanced OAuth settings** | не трогать, если выбран `No authentication`. |
 | **I understand and want to continue** | поставить галочку. |
@@ -145,7 +145,7 @@ Authorization: Bearer <device token>
 >    **Add custom MCP server**.
 > 2. **Name:** `MateBook16`.
 > 3. **Connection:** `Server URL`, вставьте ссылку:
->    `https://racknerd-5a24bf9.merino-carob.ts.net/mcp?user=matebook16&token=lk_…`
+>    `https://<your-gateway-domain>/mcp?user=matebook16&token=lk_…`
 > 4. **Authentication:** `No authentication` (ссылка уже содержит ключ).
 > 5. Поставьте галочку риска и нажмите **Create as a plugin**.
 > 6. В новом чате попросите `mesh_status` — должен вернуться `node_version`.

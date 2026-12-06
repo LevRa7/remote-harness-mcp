@@ -13,7 +13,7 @@ Google Cloud — только upstream-провайдер личности. Он
 
 ## 0. Для текущего Racknerd-хоста (192.129.148.93)
 
-Проверено по SSH: хост `racknerd-5a24bf9`, публичный домен **`<your-domain>`**
+Проверено по SSH: хост `<your-vps-host>`, публичный домен **`<your-domain>`**
 (резолвится в `192.129.148.93`), TLS-сертификат действует, шлюз отвечает
 `https://<your-domain>/health` → `200`, `/sse` → `401` (значит, это шлюз).
 
@@ -31,7 +31,7 @@ https://<your-domain>/account/auth/google/callback
 
 Не используйте `accounts.<your-domain>`: этот vhost намеренно отдаёт
 `410 Gone` после инцидента с фишинговым зеркалом (см. конфиг nginx
-`gemini-accounts-gone.<your-domain>`). `racknerd-5a24bf9.merino-carob.ts.net`
+`gemini-accounts-gone.<your-domain>`). `<your-gateway-domain>`
 — Tailscale-адрес `100.x`, серверы Google до него не достучатся, для OAuth он не
 подходит.
 
