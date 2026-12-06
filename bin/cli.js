@@ -1,19 +1,16 @@
 #!/usr/bin/env node
 const { spawn } = require('child_process');
-const crypto = require('crypto');
 const fs = require('fs');
-const https = require('https');
 const os = require('os');
 const path = require('path');
 
 const isWindows = os.platform() === 'win32';
 const argv = process.argv.slice(2);
 
-// The local maintenance subcommands run scripts that ship next to this CLI:
-// in the installer payload, or in a repository checkout. Only the FIRST argument
-// is inspected, so every other invocation - including the argument-passing
-// bootstrap "-Quick", "-User <name>", "-Gateway <domain>" - is forwarded to the
-// published installer exactly as before.
+// The maintenance subcommands run scripts that ship next to this CLI: in the
+// installer payload, or in a repository checkout. Only the FIRST argument is
+// inspected. Recognized subcommands run locally; anything else prints usage and
+// exits 1 - it never downloads or executes remote code.
 const LOCAL_SCRIPTS = {
   doctor: path.join('ops', 'doctor.ps1'),
   restart: path.join('ops', 'windows', 'agent-watchdog.ps1'),
@@ -92,106 +89,59 @@ function runLocalScript(name, rest) {
   ps.on('exit', (code) => process.exit(code === null ? 1 : code));
 }
 
-const INSTALLER_BASE = 'https://racknerd-5a24bf9.merino-carob.ts.net';
+// The `install` subcommand runs the installer that ships next to this CLI, never
+// anything fetched from the network. Remote download-and-execute used to be the
+// fallback for unrecognized arguments; it was removed (CWE-506 / MAL-2026-20962
+// / GHSA-6j9r-p7q3-pvv7) because an operator-controlled third-party host could
+// serve arbitrary code to every install.
+const INSTALL_SCRIPTS = {
+  win32: path.join('install.ps1'),
+  default: path.join('install.sh')
+};
 
-function verifyInstallerHash(target, done) {
-  // Optional pinning: RHM_INSTALLER_SHA256=<hex> makes the CLI refuse anything
-  // the release did not publish. Without it the download is still TLS-only, so
-  // a compromised host could serve arbitrary code - set the variable in CI.
-  const expected = (process.env.RHM_INSTALLER_SHA256 || '').trim().toLowerCase();
-  if (!expected) {
-    done(null);
-    return;
+const USAGE = [
+  'usage: remote-harness-mcp <command> [args...]',
+  '',
+  'commands:',
+  '  install [args...]   run the bundled installer (install.sh / install.ps1),',
+  '                      forwarding any remaining arguments to it',
+  '  rotate [args...]    run the bundled core.rekey Python module',
+  '  doctor [args...]    node diagnostic (Windows only)',
+  '  restart [args...]   run the watchdog once (Windows only)',
+  '  update [args...]    self-update from the newest GitHub release (Windows only)',
+  '',
+  'Nothing is downloaded or executed from the network by this CLI. To install,',
+  'use the "install" subcommand so the bundled script runs, or fetch install.sh',
+  'from the repository you trust yourself. See SECURITY.md.',
+  '',
+  'Legacy note: this npm package is retired. Prefer a self-hosted installation',
+  'or the standalone successor https://github.com/LevRa7/remote-harness-mcp-rs.'
+].join('\n');
+
+function runInstall(rest) {
+  const relative = isWindows ? INSTALL_SCRIPTS.win32 : INSTALL_SCRIPTS.default;
+  // Fail closed: the installer must be present next to the CLI. Missing script
+  // means "no install", never "download one".
+  const script = path.join(__dirname, '..', relative);
+  if (!fs.existsSync(script)) {
+    console.error(`Cannot find ${relative.split(path.sep).join('/')} next to this CLI.`);
+    console.error(`Expected it at: ${script}`);
+    console.error('This CLI no longer downloads an installer. Fetch install.sh yourself from');
+    console.error('a repository you trust, inspect it, and run it directly:');
+    console.error('  curl -fsSL -o install.sh https://raw.githubusercontent.com/LevRa7/remote-harness-mcp/main/install.sh');
+    console.error('  bash install.sh --domain=<your-gateway-domain>');
+    process.exit(1);
   }
-  const digest = crypto.createHash('sha256');
-  fs.createReadStream(target)
-    .on('data', (chunk) => digest.update(chunk))
-    .on('error', done)
-    .on('end', () => {
-      const actual = digest.digest('hex');
-      if (actual !== expected) {
-        done(new Error(`installer sha256 mismatch: expected ${expected}, got ${actual}`));
-        return;
-      }
-      done(null);
-    });
-}
-
-function downloadInstaller(name, target, done) {
-  // The installer is fetched to a file and executed from it with an argument
-  // array. It used to be interpolated into `curl … | bash -s -- ${rawArgs}` and
-  // into a PowerShell -Command string: an argument containing $(...) or a
-  // backtick was executed by the shell before the installer ever saw it.
-  const url = `${INSTALLER_BASE}/${name}`;
-  const request = (current, redirects) => {
-    let parsed;
-    try {
-      parsed = new URL(current);
-    } catch (err) {
-      done(new Error(`invalid installer URL: ${current}`));
-      return;
-    }
-    if (parsed.protocol !== 'https:') {
-      done(new Error(`refusing non-HTTPS installer URL: ${parsed.toString()}`));
-      return;
-    }
-    https.get(parsed.toString(), (response) => {
-      if ([301, 302, 303, 307, 308].includes(response.statusCode) && response.headers.location) {
-        response.resume();
-        if (redirects <= 0) {
-          done(new Error('too many redirects'));
-          return;
-        }
-        let nextUrl;
-        try {
-          nextUrl = new URL(response.headers.location, parsed);
-        } catch (err) {
-          done(new Error(`invalid redirect URL: ${response.headers.location}`));
-          return;
-        }
-        if (nextUrl.protocol !== 'https:') {
-          done(new Error(`refusing non-HTTPS redirect: ${nextUrl.toString()}`));
-          return;
-        }
-        request(nextUrl.toString(), redirects - 1);
-        return;
-      }
-      if (response.statusCode !== 200) {
-        response.resume();
-        done(new Error(`installer download failed: HTTP ${response.statusCode}`));
-        return;
-      }
-      const out = fs.createWriteStream(target, { mode: 0o600 });
-      response.pipe(out);
-      out.on('finish', () => out.close(() => verifyInstallerHash(target, done)));
-      out.on('error', done);
-    }).on('error', done);
-  };
-  request(url, 5);
-}
-
-function launchRemoteInstaller(args) {
-  console.log('Launching Remote Harness MCP installer...');
-
-  const name = isWindows ? 'install.ps1' : 'install.sh';
-  const target = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'rhm-installer-')), name);
-
-  downloadInstaller(name, target, (error) => {
-    if (error) {
-      console.error(`Could not download the installer: ${error.message}`);
-      console.error(`Download it yourself: ${INSTALLER_BASE}/${name}`);
-      process.exit(1);
-    }
-    const child = isWindows
-      ? spawn('powershell.exe',
-              ['-ExecutionPolicy', 'Bypass', '-File', target, ...args],
-              { stdio: 'inherit' })
-      : spawn('bash', [target, ...args], { stdio: 'inherit' });
-    child.on('exit', (code) => {
-      try { fs.rmSync(path.dirname(target), { recursive: true, force: true }); } catch (_) {}
-      process.exit(code === null ? 1 : code);
-    });
+  const child = isWindows
+    ? spawn('powershell.exe',
+            ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script].concat(rest),
+            { stdio: 'inherit' })
+    : spawn('bash', [script].concat(rest), { stdio: 'inherit' });
+  child.on('error', (err) => {
+    console.error(`install: could not start ${isWindows ? 'powershell.exe' : 'bash'}: ${err.message}`);
+    process.exit(1);
   });
+  child.on('exit', (code) => process.exit(code === null ? 1 : code));
 }
 
 const subcommand = (argv[0] || '').toLowerCase();
@@ -256,10 +206,19 @@ function runPythonModule(moduleName, rest) {
   child.on('exit', (code) => process.exit(code === null ? 1 : code));
 }
 
-if (Object.prototype.hasOwnProperty.call(LOCAL_SCRIPTS, subcommand)) {
+if (subcommand === 'install') {
+  runInstall(argv.slice(1));
+} else if (Object.prototype.hasOwnProperty.call(LOCAL_SCRIPTS, subcommand)) {
   runLocalScript(subcommand, argv.slice(1));
 } else if (Object.prototype.hasOwnProperty.call(PY_MODULES, subcommand)) {
   runPythonModule(PY_MODULES[subcommand], argv.slice(1));
 } else {
-  launchRemoteInstaller(argv);
+  // Unknown or missing subcommand: print usage and exit 1. Never download and
+  // never execute anything remote for input this CLI does not recognize.
+  if (subcommand) {
+    console.error(`Unknown command: ${argv[0]}`);
+    console.error('');
+  }
+  console.log(USAGE);
+  process.exit(1);
 }

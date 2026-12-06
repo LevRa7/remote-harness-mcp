@@ -5,6 +5,15 @@
 
 [English](README.md) | [🇷🇺 Русская версия](README_RU.md)
 
+> [!IMPORTANT]
+> **Deprecated / retired.** The legacy npm package `remote-harness-mcp` is no
+> longer maintained. Use a **self-hosted installation** or the standalone
+> successor [`LevRa7/remote-harness-mcp-rs`](https://github.com/LevRa7/remote-harness-mcp-rs).
+> See [SECURITY.md](SECURITY.md) for the security model and the remediation of
+> **GHSA-6j9r-p7q3-pvv7** / **MAL-2026-20962** (CWE-506): the CLI no longer
+> downloads or executes a remote installer — unrecognized arguments print usage
+> and exit `1`, and `install` runs only the locally bundled script.
+
 ---
 
 ## 💡 The idea
@@ -202,6 +211,10 @@ Every answer was produced by `system_vitals`, `device_info`, `device_capture` an
 | 🆓 **Free & open source** | MIT license, works with the free Gemini tier. |
 
 ---
+
+## 🆕 What's new in v0.7.7
+
+- **Supply-chain hardening — no shipped host, no silent remote execution (`tests/test_security_no_hardcoded_host.py`, `bin/cli.js`, `core/domain.py`)**: operator-owned gateway hosts can never appear again in `bin/`, `core/`, `npm/`, the installers, `deploy_gateway.sh`, `gateway.py` or `package.json` — a new test greps every one of those paths and fails on `racknerd-5a24bf9`, `merino-carob.ts.net` or `smart-server.online`. `core/domain.py` keeps `DEFAULT_PUBLIC_BASE_URL = ""`, so no unconfigured node dials a host its user does not own (CWE-506 / MAL-2026-20962). `bin/cli.js` no longer imports `http`/`https` and retains none of `INSTALLER_BASE`, `launchRemoteInstaller`, `downloadInstaller`, `| bash` or `| iex`; an unrecognized flag prints usage and exits 1 instead of fetching remote code. Doc examples are now `<your-gateway-domain>` / `<your-vps-host>` placeholders. See [docs/releases/v0.7.7.md](docs/releases/v0.7.7.md).
 
 ## 🆕 What's new in v0.7.6
 
@@ -580,10 +593,10 @@ The release also ships a single compiled installer, for machines where you would
 not clone or download anything else — `RemoteHarnessMCP-Setup-<version>.exe`:
 
 ```powershell
-.\RemoteHarnessMCP-Setup-0.7.6.exe            # open the visual installer
-.\RemoteHarnessMCP-Setup-0.7.6.exe -Lang ru   # start in Russian
-.\RemoteHarnessMCP-Setup-0.7.6.exe -SelfTest  # headless self-check, prints JSON
-.\RemoteHarnessMCP-Setup-0.7.6.exe --version  # print the version
+.\RemoteHarnessMCP-Setup-0.7.7.exe            # open the visual installer
+.\RemoteHarnessMCP-Setup-0.7.7.exe -Lang ru   # start in Russian
+.\RemoteHarnessMCP-Setup-0.7.7.exe -SelfTest  # headless self-check, prints JSON
+.\RemoteHarnessMCP-Setup-0.7.7.exe --version  # print the version
 ```
 
 It carries the wizard, `install.ps1`, `core/` and `install.sh` inside itself, unpacks them
