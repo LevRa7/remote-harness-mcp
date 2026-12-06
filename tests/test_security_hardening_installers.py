@@ -211,9 +211,8 @@ def test_gui_safe_remote_arg_rejects_injection(bad_value):
 def test_cli_js_enforces_https_only_without_http_downgrade():
     text = _read(CLI_JS)
     assert "require('http')" not in text
-    assert "parsed.protocol !== 'https:'" in text
-    assert "nextUrl.protocol !== 'https:'" in text
-    assert "https.get(" in text
+    assert "require('https')" not in text
+    assert "downloadInstaller" not in text
 
     node = shutil.which("node")
     if node:

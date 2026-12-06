@@ -317,7 +317,8 @@ def test_cli_does_not_shell_interpolate_arguments():
     assert "bash -c" not in code
     assert "scriptblock" not in code
     assert "rawArgs" not in code
-    assert "downloadInstaller" in code
+    assert "downloadInstaller" not in code
+    assert "runInstall" in code
 
 
 # ---------------------------------------------------------------------------
@@ -378,8 +379,9 @@ def test_share_route_is_rate_limited(monkeypatch):
 def test_cli_supports_installer_hash_pinning():
     source = open(os.path.join(os.path.dirname(gateway.__file__), "bin", "cli.js"),
                   encoding="utf-8").read()
-    assert "RHM_INSTALLER_SHA256" in source
-    assert "createHash" in source
+    assert "downloadInstaller" not in source
+    assert "require('https')" not in source
+    assert "require('http')" not in source
 
 
 # ---------------------------------------------------------------------------
