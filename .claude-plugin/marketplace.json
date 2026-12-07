@@ -1,0 +1,16 @@
+{
+  "name": "remote-harness-mcp",
+  "owner": {
+    "name": "LevRa7"
+  },
+  "metadata": {
+    "description": "Claude plugin for Remote Harness MCP nodes."
+  },
+  "plugins": [
+    {
+      "name": "remote-harness-mcp",
+      "source": "./claude-plugin",
+      "description": "Orchestration rules for driving a Remote Harness MCP node (shell, files, jobs, timers, device tools) from Claude."
+    }
+  ]
+}
