@@ -285,7 +285,7 @@ def _http_form_post(url: str, form: Dict[str, str], timeout: int = 30) -> Tuple[
     req = urllib.request.Request(
         url,
         data=encoded,
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": "remote-harness-mcp"},
         method="POST",
     )
     try:
