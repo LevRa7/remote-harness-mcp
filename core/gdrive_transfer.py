@@ -72,7 +72,7 @@ _ALREADY_COMPRESSED_EXTS = frozenset({
 DEFAULT_CLIENT_ID = ""
 DEFAULT_CLIENT_SECRET = ""
 # Optional public stateless OAuth proxy URL (e.g. Cloudflare Worker). Never a secret.
-DEFAULT_OAUTH_PROXY_URL = ""
+DEFAULT_OAUTH_PROXY_URL = "https://rhm-gdrive-oauth-proxy.levra772.workers.dev"
 
 
 @dataclass(frozen=True)

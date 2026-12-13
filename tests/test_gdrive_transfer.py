@@ -49,9 +49,13 @@ def test_env_override_takes_highest_precedence(_isolated_config_dir, monkeypatch
     assert gt.load_client_credentials() == ("env-id", "env-secret")
 
 
-def test_unconfigured_raises_and_no_embedded_secret(_isolated_config_dir):
+def test_unconfigured_raises_and_no_embedded_secret(_isolated_config_dir, monkeypatch):
     src = Path(gt.__file__).read_text(encoding="utf-8")
     assert "GOCSPX-" not in src
+    default_cfg = gt.load_auth_config()
+    assert default_cfg.mode == "proxy"
+    assert default_cfg.proxy_url == gt.DEFAULT_OAUTH_PROXY_URL
+    monkeypatch.setattr(gt, "DEFAULT_OAUTH_PROXY_URL", "")
     with pytest.raises(gt.GDriveConfigError, match="RHM_GDRIVE_OAUTH_PROXY_URL"):
         gt.load_auth_config()
 
