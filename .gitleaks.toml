@@ -4,12 +4,11 @@ title = "Remote Harness MCP gitleaks config"
 useDefault = true
 
 [allowlist]
-description = "Public Google OAuth 2.0 Device Flow client (drive.file non-sensitive scope only) in core/gdrive_transfer.py"
+description = "Placeholder redacted token in scrubbed history"
 condition = "AND"
 paths = [
     '''core/gdrive_transfer\.py''',
 ]
 regexes = [
-    '''REDACTED_GDRIVE_CLIENT_ID\.apps\.googleusercontent\.com''',
     '''REDACTED_GDRIVE_CLIENT_SECRET''',
 ]

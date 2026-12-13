@@ -65,15 +65,56 @@ _ALREADY_COMPRESSED_EXTS = frozenset({
     ".zip", ".gz", ".bz2", ".xz", ".7z", ".rar", ".zst", ".pdf",
 })
 
-# Public OAuth 2.0 client for "TVs and Limited Input devices" (non-sensitive
-# drive.file scope only). Per Google's Device Flow docs, installed/device
-# clients are public clients and do not grant access to any developer account.
-# Users can override these via RHM_GDRIVE_CLIENT_ID / RHM_GDRIVE_CLIENT_SECRET
-# or by placing their own gdrive_client.json in the node's config directory.
-DEFAULT_CLIENT_ID = (
-    "REDACTED_GDRIVE_CLIENT_ID"
-)
-DEFAULT_CLIENT_SECRET = "REDACTED_GDRIVE_CLIENT_SECRET"
+# Never hardcode Google OAuth client secrets in public open-source code.
+# Configure either:
+#   - Stateless OAuth proxy: RHM_GDRIVE_OAUTH_PROXY_URL (or {"oauth_proxy_url": "..."} in gdrive_client.json)
+#   - BYOK direct credentials: RHM_GDRIVE_CLIENT_ID / RHM_GDRIVE_CLIENT_SECRET or gdrive_client.json
+DEFAULT_CLIENT_ID = ""
+DEFAULT_CLIENT_SECRET = ""
+# Optional public stateless OAuth proxy URL (e.g. Cloudflare Worker). Never a secret.
+DEFAULT_OAUTH_PROXY_URL = ""
+
+
+@dataclass(frozen=True)
+class GDriveAuthConfig:
+    mode: str  # "direct" or "proxy"
+    client_id: str = ""
+    client_secret: str = ""
+    proxy_url: str = ""
+
+    @property
+    def device_code_url(self) -> str:
+        if self.mode == "proxy":
+            return f"{self.proxy_url}/device/code"
+        return DEVICE_CODE_URL
+
+    @property
+    def token_url(self) -> str:
+        if self.mode == "proxy":
+            return f"{self.proxy_url}/token"
+        return TOKEN_URL
+
+
+def _normalize_proxy_url(raw: str) -> str:
+    trimmed = raw.strip().rstrip("/")
+    if not trimmed:
+        raise GDriveConfigError("RHM_GDRIVE_OAUTH_PROXY_URL must not be empty.")
+    lower = trimmed.lower()
+    is_https = lower.startswith("https://")
+    is_loopback = (
+        lower.startswith("http://127.0.0.1:")
+        or lower == "http://127.0.0.1"
+        or lower.startswith("http://localhost:")
+        or lower == "http://localhost"
+        or lower.startswith("http://[::1]:")
+        or lower == "http://[::1]"
+    )
+    if not is_https and not is_loopback:
+        raise GDriveConfigError(
+            "RHM_GDRIVE_OAUTH_PROXY_URL must use https:// "
+            "(or http://127.0.0.1 / http://localhost for local testing)."
+        )
+    return trimmed
 
 _LAST_AUTO_CLEANUP_AT = 0.0
 _AUTO_CLEANUP_LOCK = threading.Lock()
@@ -171,18 +212,23 @@ def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
             pass
 
 
-def load_client_credentials() -> Tuple[str, str]:
-    """Resolve OAuth client credentials in priority order:
+def load_auth_config() -> GDriveAuthConfig:
+    """Resolve Google Drive OAuth configuration in priority order:
 
-    1. Environment variables: ``RHM_GDRIVE_CLIENT_ID`` / ``RHM_GDRIVE_CLIENT_SECRET``
-    2. User override file: ``<config_dir>/gdrive_client.json`` (also checks
-       ``~/.remote-harness-mcp/gdrive_client.json`` as a legacy convenience path)
-    3. Built-in public ``DEFAULT_CLIENT_ID`` / ``DEFAULT_CLIENT_SECRET``
+    1. Environment variables: ``RHM_GDRIVE_CLIENT_ID`` / ``RHM_GDRIVE_CLIENT_SECRET`` (direct BYOK)
+    2. Environment variable: ``RHM_GDRIVE_OAUTH_PROXY_URL`` (stateless OAuth proxy)
+    3. User config file: ``<config_dir>/gdrive_client.json`` (also checks
+       ``~/.remote-harness-mcp/gdrive_client.json``) with either ``client_id`` + ``client_secret``
+       or ``oauth_proxy_url`` / ``proxy_url``
     """
     env_id = os.environ.get("RHM_GDRIVE_CLIENT_ID", "").strip()
     env_secret = os.environ.get("RHM_GDRIVE_CLIENT_SECRET", "").strip()
     if env_id and env_secret:
-        return env_id, env_secret
+        return GDriveAuthConfig(mode="direct", client_id=env_id, client_secret=env_secret)
+
+    env_proxy = os.environ.get("RHM_GDRIVE_OAUTH_PROXY_URL", "").strip()
+    if env_proxy:
+        return GDriveAuthConfig(mode="proxy", proxy_url=_normalize_proxy_url(env_proxy))
 
     candidate_paths = [get_client_override_path()]
     legacy_path = Path.home() / ".remote-harness-mcp" / "gdrive_client.json"
@@ -197,17 +243,37 @@ def load_client_credentials() -> Tuple[str, str]:
                 cid = str(section.get("client_id", "")).strip()
                 csec = str(section.get("client_secret", "")).strip()
                 if cid and csec:
-                    return cid, csec
+                    return GDriveAuthConfig(mode="direct", client_id=cid, client_secret=csec)
+                proxy_raw = str(
+                    section.get("oauth_proxy_url") or section.get("proxy_url") or ""
+                ).strip()
+                if proxy_raw:
+                    return GDriveAuthConfig(
+                        mode="proxy", proxy_url=_normalize_proxy_url(proxy_raw)
+                    )
+            except GDriveConfigError:
+                raise
             except (OSError, json.JSONDecodeError, AttributeError) as exc:
                 raise GDriveConfigError(f"Invalid {override_path}: {exc}") from exc
 
-    if DEFAULT_CLIENT_ID and DEFAULT_CLIENT_SECRET:
-        return DEFAULT_CLIENT_ID, DEFAULT_CLIENT_SECRET
+    if DEFAULT_OAUTH_PROXY_URL.strip():
+        return GDriveAuthConfig(mode="proxy", proxy_url=_normalize_proxy_url(DEFAULT_OAUTH_PROXY_URL))
 
     raise GDriveConfigError(
-        "Google Drive OAuth client is not configured. "
-        f"Place your TV/Limited-Input client JSON at '{get_client_override_path()}', "
+        "Google Drive OAuth is not configured. "
+        "Set RHM_GDRIVE_OAUTH_PROXY_URL to a stateless OAuth proxy, "
+        f"or place your TV/Limited-Input client JSON at '{get_client_override_path()}', "
         "or set RHM_GDRIVE_CLIENT_ID and RHM_GDRIVE_CLIENT_SECRET."
+    )
+
+
+def load_client_credentials() -> Tuple[str, str]:
+    """Backward-compatible helper returning ``(client_id, client_secret)`` for direct BYOK mode."""
+    cfg = load_auth_config()
+    if cfg.mode == "direct":
+        return cfg.client_id, cfg.client_secret
+    raise GDriveConfigError(
+        "Direct Google Drive OAuth credentials are not configured (currently using oauth_proxy_url)."
     )
 
 
@@ -311,16 +377,15 @@ class GDriveAuthManager:
         return record
 
     def _refresh_access_token(self, refresh_token: str) -> Optional[str]:
-        client_id, client_secret = load_client_credentials()
-        status, data = _http_form_post(
-            TOKEN_URL,
-            {
-                "client_id": client_id,
-                "client_secret": client_secret,
-                "refresh_token": refresh_token,
-                "grant_type": "refresh_token",
-            },
-        )
+        auth = load_auth_config()
+        form = {
+            "refresh_token": refresh_token,
+            "grant_type": "refresh_token",
+        }
+        if auth.mode == "direct":
+            form["client_id"] = auth.client_id
+            form["client_secret"] = auth.client_secret
+        status, data = _http_form_post(auth.token_url, form)
         if status == 200 and "access_token" in data:
             saved = self._save_token(data, existing_refresh=refresh_token)
             return str(saved["access_token"])
@@ -368,14 +433,11 @@ class GDriveAuthManager:
         }
 
     def _start_device_flow(self) -> PendingDeviceAuth:
-        client_id, client_secret = load_client_credentials()
-        status, data = _http_form_post(
-            DEVICE_CODE_URL,
-            {
-                "client_id": client_id,
-                "scope": DRIVE_FILE_SCOPE,
-            },
-        )
+        auth = load_auth_config()
+        form = {"scope": DRIVE_FILE_SCOPE}
+        if auth.mode == "direct":
+            form["client_id"] = auth.client_id
+        status, data = _http_form_post(auth.device_code_url, form)
         if status != 200 or "device_code" not in data:
             raise GDriveError(f"Failed to start Google Device Flow: {data}")
 
@@ -389,27 +451,26 @@ class GDriveAuthManager:
 
         worker = threading.Thread(
             target=self._poll_device_token,
-            args=(pending, client_id, client_secret),
+            args=(pending, auth),
             daemon=True,
             name="rhm-gdrive-oauth-poll",
         )
         worker.start()
         return pending
 
-    def _poll_device_token(self, pending: PendingDeviceAuth, client_id: str, client_secret: str) -> None:
+    def _poll_device_token(self, pending: PendingDeviceAuth, auth: GDriveAuthConfig) -> None:
         interval = pending.interval
         while time.time() < pending.expires_at:
             time.sleep(interval)
             try:
-                status, data = _http_form_post(
-                    TOKEN_URL,
-                    {
-                        "client_id": client_id,
-                        "client_secret": client_secret,
-                        "device_code": pending.device_code,
-                        "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
-                    },
-                )
+                form = {
+                    "device_code": pending.device_code,
+                    "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                }
+                if auth.mode == "direct":
+                    form["client_id"] = auth.client_id
+                    form["client_secret"] = auth.client_secret
+                status, data = _http_form_post(auth.token_url, form)
             except Exception as exc:
                 pending.error = str(exc)
                 continue

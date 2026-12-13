@@ -18,9 +18,12 @@ def _isolated_config_dir(tmp_path, monkeypatch):
     cfg = tmp_path / "rhm-config"
     cfg.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("MESH_CONFIG_DIR", str(cfg))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.delenv("RHM_DATA_DIR", raising=False)
     monkeypatch.delenv("RHM_GDRIVE_CLIENT_ID", raising=False)
     monkeypatch.delenv("RHM_GDRIVE_CLIENT_SECRET", raising=False)
+    monkeypatch.delenv("RHM_GDRIVE_OAUTH_PROXY_URL", raising=False)
     monkeypatch.delenv("MESH_READ_ONLY", raising=False)
     gt._AUTH_MANAGER._pending = None
     return cfg
@@ -46,6 +49,34 @@ def test_env_override_takes_highest_precedence(_isolated_config_dir, monkeypatch
     assert gt.load_client_credentials() == ("env-id", "env-secret")
 
 
+def test_unconfigured_raises_and_no_embedded_secret(_isolated_config_dir):
+    src = Path(gt.__file__).read_text(encoding="utf-8")
+    assert "GOCSPX-" not in src
+    with pytest.raises(gt.GDriveConfigError, match="RHM_GDRIVE_OAUTH_PROXY_URL"):
+        gt.load_auth_config()
+
+
+def test_oauth_proxy_url_env_and_file(_isolated_config_dir, monkeypatch):
+    override = _isolated_config_dir / "gdrive_client.json"
+    override.write_text(
+        json.dumps({"oauth_proxy_url": "https://oauth.example.com/"}),
+        encoding="utf-8",
+    )
+    cfg = gt.load_auth_config()
+    assert cfg.mode == "proxy"
+    assert cfg.device_code_url == "https://oauth.example.com/device/code"
+    assert cfg.token_url == "https://oauth.example.com/token"
+
+    monkeypatch.setenv("RHM_GDRIVE_OAUTH_PROXY_URL", "http://insecure.example.com")
+    with pytest.raises(gt.GDriveConfigError, match="https://"):
+        gt.load_auth_config()
+
+    monkeypatch.setenv("RHM_GDRIVE_OAUTH_PROXY_URL", "https://proxy.rhm.workers.dev/")
+    cfg_env = gt.load_auth_config()
+    assert cfg_env.mode == "proxy"
+    assert cfg_env.proxy_url == "https://proxy.rhm.workers.dev" 
+
+
 def test_refuses_uploading_files_from_config_dir(_isolated_config_dir):
     secret_file = _isolated_config_dir / "agent.env"
     secret_file.write_text("TOKEN=secret\n", encoding="utf-8")
@@ -63,7 +94,8 @@ def test_refuses_when_read_only(tmp_path, monkeypatch):
     assert "MESH_READ_ONLY" in res["error"]
 
 
-def test_device_flow_returns_auth_required_and_reuses_pending(tmp_path):
+def test_device_flow_returns_auth_required_and_reuses_pending(tmp_path, monkeypatch):
+    monkeypatch.setenv("RHM_GDRIVE_OAUTH_PROXY_URL", "https://proxy.rhm.workers.dev")
     sample = tmp_path / "report.txt"
     sample.write_text("hello drive", encoding="utf-8")
 
