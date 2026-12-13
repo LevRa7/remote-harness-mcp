@@ -157,7 +157,11 @@ def get_user_data_dir() -> Path:
     return base
 
 
-def get_token_path() -> Path:
+def get_token_path(account: Optional[str] = None) -> Path:
+    if account and str(account).strip():
+        slug = re.sub(r"[^a-z0-9._-]", "_", str(account).strip().lower().replace("@", "_at_")).strip("._-")
+        if slug:
+            return get_user_data_dir() / f"gdrive_token_{slug}.json"
     return get_user_data_dir() / "gdrive_token.json"
 
 
@@ -354,8 +358,8 @@ class GDriveAuthManager:
         self._lock = threading.Lock()
         self._pending: Optional[PendingDeviceAuth] = None
 
-    def _load_token(self) -> Optional[Dict[str, Any]]:
-        path = get_token_path()
+    def _load_token(self, account: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        path = get_token_path(account)
         if not path.is_file():
             return None
         try:
@@ -363,7 +367,7 @@ class GDriveAuthManager:
         except (OSError, json.JSONDecodeError):
             return None
 
-    def _save_token(self, token_data: Dict[str, Any], existing_refresh: Optional[str] = None) -> Dict[str, Any]:
+    def _save_token(self, token_data: Dict[str, Any], existing_refresh: Optional[str] = None, account: Optional[str] = None) -> Dict[str, Any]:
         expires_in = int(token_data.get("expires_in", 3600))
         record = {
             "access_token": token_data["access_token"],
@@ -373,10 +377,10 @@ class GDriveAuthManager:
             "expires_at": time.time() + max(expires_in - 60, 60),
             "updated_at": int(time.time()),
         }
-        _atomic_write_json(get_token_path(), record)
+        _atomic_write_json(get_token_path(account), record)
         return record
 
-    def _refresh_access_token(self, refresh_token: str) -> Optional[str]:
+    def _refresh_access_token(self, refresh_token: str, account: Optional[str] = None) -> Optional[str]:
         auth = load_auth_config()
         form = {
             "refresh_token": refresh_token,
@@ -387,19 +391,19 @@ class GDriveAuthManager:
             form["client_secret"] = auth.client_secret
         status, data = _http_form_post(auth.token_url, form)
         if status == 200 and "access_token" in data:
-            saved = self._save_token(data, existing_refresh=refresh_token)
+            saved = self._save_token(data, existing_refresh=refresh_token, account=account)
             return str(saved["access_token"])
 
         if data.get("error") == "invalid_grant":
-            get_token_path().unlink(missing_ok=True)
+            get_token_path(account).unlink(missing_ok=True)
             return None
 
         raise GDriveError(f"Failed to refresh Google Drive token: {data}")
 
-    def get_access_token_or_auth_prompt(self) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+    def get_access_token_or_auth_prompt(self, account: Optional[str] = None) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
         """Return ``(access_token, None)`` if authorized, else ``(None, auth_required_payload)``."""
         with self._lock:
-            token = self._load_token()
+            token = self._load_token(account=account)
             if token and token.get("access_token"):
                 if float(token.get("expires_at", 0)) > time.time():
                     return str(token["access_token"]), None
@@ -413,7 +417,7 @@ class GDriveAuthManager:
                 remaining = int(self._pending.expires_at - time.time())
                 return None, self._format_auth_prompt(self._pending, remaining)
 
-            pending = self._start_device_flow()
+            pending = self._start_device_flow(account=account)
             self._pending = pending
             remaining = int(pending.expires_at - time.time())
             return None, self._format_auth_prompt(pending, remaining)
@@ -432,7 +436,7 @@ class GDriveAuthManager:
             ),
         }
 
-    def _start_device_flow(self) -> PendingDeviceAuth:
+    def _start_device_flow(self, account: Optional[str] = None) -> PendingDeviceAuth:
         auth = load_auth_config()
         form = {"scope": DRIVE_FILE_SCOPE}
         if auth.mode == "direct":
@@ -451,14 +455,14 @@ class GDriveAuthManager:
 
         worker = threading.Thread(
             target=self._poll_device_token,
-            args=(pending, auth),
+            args=(pending, auth, account),
             daemon=True,
             name="rhm-gdrive-oauth-poll",
         )
         worker.start()
         return pending
 
-    def _poll_device_token(self, pending: PendingDeviceAuth, auth: GDriveAuthConfig) -> None:
+    def _poll_device_token(self, pending: PendingDeviceAuth, auth: GDriveAuthConfig, account: Optional[str] = None) -> None:
         interval = pending.interval
         while time.time() < pending.expires_at:
             time.sleep(interval)
@@ -477,7 +481,7 @@ class GDriveAuthManager:
 
             if status == 200 and "access_token" in data:
                 with self._lock:
-                    self._save_token(data)
+                    self._save_token(data, account=account)
                     pending.status = "authorized"
                 return
 
@@ -514,7 +518,7 @@ class GDriveAuthManager:
                     revoked = status == 200
                 except Exception:
                     revoked = False
-        get_token_path().unlink(missing_ok=True)
+        get_token_path(account).unlink(missing_ok=True)
         with self._lock:
             self._pending = None
         return {"status": "ok", "revoked_remotely": revoked, "token_deleted": True}
@@ -803,6 +807,7 @@ def _build_temp_zip(files: List[Tuple[Path, str]], zip_path: Path) -> None:
 def delete_gdrive_files(
     file_id: Optional[str] = None,
     file_ids: Optional[Iterable[str]] = None,
+    account: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Delete one or more Drive files created by this app immediately."""
     targets: List[str] = []
@@ -817,7 +822,7 @@ def delete_gdrive_files(
         return {"error": "file_id or file_ids is required for action='delete'"}
 
     try:
-        access_token, auth_prompt = _AUTH_MANAGER.get_access_token_or_auth_prompt()
+        access_token, auth_prompt = _AUTH_MANAGER.get_access_token_or_auth_prompt(account=account)
         if auth_prompt is not None:
             return auth_prompt
         assert access_token is not None
@@ -898,6 +903,7 @@ def _grant_anyone_reader(access_token: str, file_id: str) -> Dict[str, Any]:
 def share_gdrive_access(
     *,
     share_with_email: Optional[str] = None,
+    account: Optional[str] = None,
     anyone_with_link: bool = False,
     file_id: Optional[str] = None,
     file_ids: Optional[List[str]] = None,
@@ -932,7 +938,7 @@ def share_gdrive_access(
         }
 
     try:
-        access_token, auth_prompt = _AUTH_MANAGER.get_access_token_or_auth_prompt()
+        access_token, auth_prompt = _AUTH_MANAGER.get_access_token_or_auth_prompt(account=account)
         if auth_prompt is not None:
             return auth_prompt
         assert access_token is not None
@@ -980,6 +986,7 @@ def share_gdrive(
     chunks: int = 1,
     glob_pattern: str = "*",
     archive_name: Optional[str] = None,
+    account: Optional[str] = None,
     share_with_email: Optional[str] = None,
     anyone_with_link: bool = False,
     max_age_hours: float = 24.0,
@@ -1001,22 +1008,24 @@ def share_gdrive(
     - ``logout``: revoke and delete the local Google Drive OAuth token.
     """
     act = (action or "upload").strip().lower()
-    if act in ("cleanup", "logout") and not get_token_path().is_file():
+    account_clean = _validate_email(account) if (account and str(account).strip()) else None
+    if act in ("cleanup", "logout") and not get_token_path(account_clean).is_file():
         return {"ok": True, "action": act, "cleaned": 0, "note": "not_authenticated"}
     if act == "logout":
-        return gdrive_logout()
+        return gdrive_logout(account=account_clean)
     if act == "share":
         return share_gdrive_access(
             share_with_email=share_with_email,
+            account=account_clean,
             anyone_with_link=anyone_with_link,
             file_id=file_id,
             file_ids=file_ids,
             folder_name=folder_name,
         )
     if act == "delete":
-        return delete_gdrive_files(file_id=file_id, file_ids=file_ids)
+        return delete_gdrive_files(file_id=file_id, file_ids=file_ids, account=account_clean)
     if act == "cleanup":
-        return cleanup_gdrive_transfers(max_age_hours=max_age_hours, folder_name=folder_name)
+        return cleanup_gdrive_transfers(max_age_hours=max_age_hours, folder_name=folder_name, account=account_clean)
     if act != "upload":
         return {"error": f"Unknown action '{action}'. Use 'upload', 'share', 'delete', 'cleanup', or 'logout'."}
 
@@ -1036,7 +1045,7 @@ def share_gdrive(
             return {"error": "Refusing to upload files from the node configuration directory."}
 
     try:
-        access_token, auth_prompt = _AUTH_MANAGER.get_access_token_or_auth_prompt()
+        access_token, auth_prompt = _AUTH_MANAGER.get_access_token_or_auth_prompt(account=account_clean)
         if auth_prompt is not None:
             return auth_prompt
         assert access_token is not None
@@ -1164,12 +1173,13 @@ def cleanup_gdrive_transfers(
     max_age_hours: float = 24.0,
     folder_name: str = TRANSFER_FOLDER_NAME,
     ephemeral_only: bool = True,
+    account: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Delete ephemeral files older than ``max_age_hours`` created by this app in ``folder_name``."""
-    if not get_token_path().is_file():
+    if not get_token_path(account).is_file():
         return {"ok": True, "action": "cleanup", "cleaned": 0, "note": "not_authenticated"}
     try:
-        access_token, auth_prompt = _AUTH_MANAGER.get_access_token_or_auth_prompt()
+        access_token, auth_prompt = _AUTH_MANAGER.get_access_token_or_auth_prompt(account=account)
         if auth_prompt is not None:
             return auth_prompt
         assert access_token is not None
@@ -1186,6 +1196,6 @@ def cleanup_gdrive_transfers(
     return {"status": "ok", "deleted_count": len(deleted), "deleted": deleted}
 
 
-def gdrive_logout() -> Dict[str, Any]:
+def gdrive_logout(account: Optional[str] = None) -> Dict[str, Any]:
     """Revoke and delete the local Google Drive OAuth token."""
-    return _AUTH_MANAGER.logout()
+    return _AUTH_MANAGER.logout(account=account)

@@ -4134,6 +4134,7 @@ SHARE_TOOL_SPECS = [
                 "chunks": {"type": "integer"},
                 "glob_pattern": {"type": "string"},
                 "archive_name": {"type": "string"},
+                "account": {"type": "string", "description": "Google account email selecting an isolated per-account OAuth token (gdrive_token_<email>.json). Pass your own Google email to keep accounts isolated."},
                 "share_with_email": {"type": "string", "description": "Google account email to grant reader access (no notification email) on the transfer folder (and file_id if provided)."},
                 "anyone_with_link": {"type": "boolean", "description": "If true, grant anyone-with-the-link reader access on uploaded file(s) or specified file_id(s) and return direct_download_url."},
                 "max_age_hours": {"type": "number"},
