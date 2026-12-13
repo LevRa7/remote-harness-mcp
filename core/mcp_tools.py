@@ -4051,6 +4051,8 @@ def _tool_share_gdrive(args: Dict[str, Any]) -> Dict[str, Any]:
         chunks=int(args.get("chunks", 1) or 1),
         glob_pattern=args.get("glob_pattern") or "*",
         archive_name=args.get("archive_name"),
+        share_with_email=args.get("share_with_email"),
+        anyone_with_link=bool(args.get("anyone_with_link", False)),
         max_age_hours=float(args.get("max_age_hours", 24.0)),
     )
 
@@ -5113,6 +5115,12 @@ TOOLS: List[Dict[str, Any]] = [
             "Upload one local file, a list of files (paths), or a directory to the user's Google Drive "
             "(_remote_harness_transfer) via OAuth 2.0 Device Flow (drive.file scope) and return file_id(s). "
             "Use paths/directory + chunks=N to pack large file sets into N zip batches for parallel subagents. "
+            "Cross-account workflow: after upload, try accessing the returned file_id with your Google Drive tool. "
+            "If access fails (host Drive account differs from client Google account), look up your own Google email "
+            "(e.g. profile:get_self_profile) and call share_gdrive(action='share', share_with_email='<email>') once "
+            "to add it as a trusted reader on the transfer folder (covers existing and future uploads), then retry. "
+            "If the client has no Google account / Drive tool, call share_gdrive(action='share', file_id='<id>', "
+            "anyone_with_link=true) (or pass anyone_with_link=true on upload) to get a direct download URL by link. "
             "Unless keep=true, uploads are ephemeral: call action='delete' with file_id/file_ids right after "
             "downloading into your sandbox. If status='auth_required', show verification_url and user_code, "
             "wait for approval, then retry."
@@ -5122,7 +5130,7 @@ TOOLS: List[Dict[str, Any]] = [
                 "path": {"type": "string"},
                 "paths": {"type": "array", "items": {"type": "string"}},
                 "folder_name": {"type": "string"},
-                "action": {"type": "string", "enum": ["upload", "delete", "cleanup", "logout"]},
+                "action": {"type": "string", "enum": ["upload", "share", "delete", "cleanup", "logout"]},
                 "file_id": {"type": "string"},
                 "file_ids": {"type": "array", "items": {"type": "string"}},
                 "keep": {"type": "boolean"},
@@ -5130,6 +5138,8 @@ TOOLS: List[Dict[str, Any]] = [
                 "chunks": {"type": "integer"},
                 "glob_pattern": {"type": "string"},
                 "archive_name": {"type": "string"},
+                "share_with_email": {"type": "string", "description": "Google account email to grant reader access (no notification email) on the transfer folder (and file_id if provided)."},
+                "anyone_with_link": {"type": "boolean", "description": "If true, grant anyone-with-the-link reader access on uploaded file(s) or specified file_id(s) and return direct_download_url."},
                 "max_age_hours": {"type": "number"},
             },
             [],

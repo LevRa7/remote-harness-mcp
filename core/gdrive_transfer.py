@@ -841,6 +841,133 @@ def delete_gdrive_files(
     }
 
 
+
+def _validate_email(raw: str) -> str:
+    trimmed = str(raw or "").strip()
+    if (
+        not trimmed
+        or len(trimmed) > 254
+        or any(ch.isspace() or ord(ch) < 32 for ch in trimmed)
+        or trimmed.count("@") != 1
+    ):
+        raise GDriveError(f"Invalid share_with_email address: {raw!r}")
+    local, domain = trimmed.split("@", 1)
+    if not local or not domain or "." not in domain:
+        raise GDriveError(f"Invalid share_with_email address: {raw!r}")
+    return trimmed
+
+
+def _grant_email_reader(access_token: str, target_id: str, email: str) -> Dict[str, Any]:
+    url = (
+        f"{DRIVE_FILES_URL}/{urllib.parse.quote(target_id, safe='')}/permissions"
+        "?sendNotificationEmail=false&fields=id,type,role,emailAddress"
+    )
+    payload = json.dumps({"type": "user", "role": "reader", "emailAddress": email}).encode("utf-8")
+    status, _, data = _http_json_request(
+        "POST",
+        url,
+        access_token,
+        body=payload,
+        content_type="application/json",
+    )
+    if status in (200, 201):
+        return data
+    msg = json.dumps(data).lower()
+    if status == 400 and ("owner" in msg or "already" in msg):
+        return {"already_has_access": True, "emailAddress": email}
+    raise GDriveError(f"Failed to share Google Drive target '{target_id}' with {email} ({status}): {data}")
+
+
+def _grant_anyone_reader(access_token: str, file_id: str) -> Dict[str, Any]:
+    url = f"{DRIVE_FILES_URL}/{urllib.parse.quote(file_id, safe='')}/permissions?fields=id,type,role"
+    payload = json.dumps({"type": "anyone", "role": "reader"}).encode("utf-8")
+    status, _, data = _http_json_request(
+        "POST",
+        url,
+        access_token,
+        body=payload,
+        content_type="application/json",
+    )
+    if status in (200, 201):
+        return data
+    raise GDriveError(
+        f"Failed to enable anyone-with-link access on Google Drive file '{file_id}' ({status}): {data}"
+    )
+
+
+def share_gdrive_access(
+    *,
+    share_with_email: Optional[str] = None,
+    anyone_with_link: bool = False,
+    file_id: Optional[str] = None,
+    file_ids: Optional[List[str]] = None,
+    folder_name: str = TRANSFER_FOLDER_NAME,
+) -> Dict[str, Any]:
+    email_clean: Optional[str] = None
+    try:
+        if share_with_email and str(share_with_email).strip():
+            email_clean = _validate_email(share_with_email)
+    except GDriveError as exc:
+        return {"error": str(exc)}
+
+    public_link = bool(anyone_with_link)
+    if not email_clean and not public_link:
+        return {"error": "action='share' requires share_with_email and/or anyone_with_link=true"}
+
+    targets: List[str] = []
+    if file_id and str(file_id).strip():
+        targets.append(str(file_id).strip())
+    if file_ids:
+        for fid in file_ids:
+            s = str(fid or "").strip()
+            if s and s not in targets:
+                targets.append(s)
+
+    if public_link and not targets:
+        return {
+            "error": (
+                "anyone_with_link=true requires file_id or file_ids "
+                "(refusing to make the whole transfer folder public)"
+            )
+        }
+
+    try:
+        access_token, auth_prompt = _AUTH_MANAGER.get_access_token_or_auth_prompt()
+        if auth_prompt is not None:
+            return auth_prompt
+        assert access_token is not None
+
+        res: Dict[str, Any] = {"ok": True, "status": "ok", "action": "share"}
+        if email_clean:
+            folder_id = _get_or_create_transfer_folder(access_token, folder_name=folder_name)
+            _grant_email_reader(access_token, folder_id, email_clean)
+            for fid in targets:
+                _grant_email_reader(access_token, fid, email_clean)
+            res["trusted_email"] = email_clean
+            res["folder_name"] = folder_name
+            res["folder_id"] = folder_id
+
+        if public_link:
+            links: List[Dict[str, Any]] = []
+            for fid in targets:
+                _grant_anyone_reader(access_token, fid)
+                links.append({
+                    "file_id": fid,
+                    "web_view_link": f"https://drive.google.com/file/d/{fid}/view",
+                    "direct_download_url": f"https://drive.google.com/uc?export=download&id={fid}",
+                })
+            res["anyone_with_link"] = True
+            if len(links) == 1:
+                res["file_id"] = links[0]["file_id"]
+                res["web_view_link"] = links[0]["web_view_link"]
+                res["direct_download_url"] = links[0]["direct_download_url"]
+            res["links"] = links
+
+        return res
+    except GDriveError as exc:
+        return {"error": str(exc)}
+
+
 def share_gdrive(
     file_path: Optional[str] = None,
     paths: Optional[List[str]] = None,
@@ -853,6 +980,8 @@ def share_gdrive(
     chunks: int = 1,
     glob_pattern: str = "*",
     archive_name: Optional[str] = None,
+    share_with_email: Optional[str] = None,
+    anyone_with_link: bool = False,
     max_age_hours: float = 24.0,
 ) -> Dict[str, Any]:
     """Upload file(s) to Google Drive, delete temporary transfers, clean up, or logout.
@@ -876,12 +1005,20 @@ def share_gdrive(
         return {"ok": True, "action": act, "cleaned": 0, "note": "not_authenticated"}
     if act == "logout":
         return gdrive_logout()
+    if act == "share":
+        return share_gdrive_access(
+            share_with_email=share_with_email,
+            anyone_with_link=anyone_with_link,
+            file_id=file_id,
+            file_ids=file_ids,
+            folder_name=folder_name,
+        )
     if act == "delete":
         return delete_gdrive_files(file_id=file_id, file_ids=file_ids)
     if act == "cleanup":
         return cleanup_gdrive_transfers(max_age_hours=max_age_hours, folder_name=folder_name)
     if act != "upload":
-        return {"error": f"Unknown action '{action}'. Use 'upload', 'delete', 'cleanup', or 'logout'."}
+        return {"error": f"Unknown action '{action}'. Use 'upload', 'share', 'delete', 'cleanup', or 'logout'."}
 
     use_batch_zip = bool(pack_zip) or bool(paths) or int(chunks or 1) > 1
     single_target: Optional[Path] = None
@@ -904,8 +1041,11 @@ def share_gdrive(
             return auth_prompt
         assert access_token is not None
 
+        email_clean = _validate_email(share_with_email) if (share_with_email and str(share_with_email).strip()) else None
         _maybe_schedule_auto_cleanup(access_token, folder_name=folder_name)
         folder_id = _get_or_create_transfer_folder(access_token, folder_name=folder_name)
+        if email_clean:
+            _grant_email_reader(access_token, folder_id, email_clean)
 
         if not use_batch_zip and single_target is not None:
             uploaded = _upload_file_to_drive(access_token, single_target, folder_id, keep=keep)
@@ -920,6 +1060,20 @@ def share_gdrive(
                 "folder_name": folder_name,
                 "ephemeral": not keep,
             }
+            if email_clean:
+                result["shared_with_email"] = email_clean
+            if anyone_with_link:
+                _grant_anyone_reader(access_token, str(uploaded["id"]))
+                result["anyone_with_link"] = True
+                result["direct_download_url"] = f"https://drive.google.com/uc?export=download&id={uploaded['id']}"
+            else:
+                result["access_hint"] = (
+                    f"If your Google Drive tool cannot read file_id '{uploaded['id']}' (account mismatch), "
+                    "look up your own Google email and call share_gdrive(action='share', "
+                    f"share_with_email='<email>') to trust your account on '{folder_name}', or call "
+                    f"share_gdrive(action='share', file_id='{uploaded['id']}', anyone_with_link=true) "
+                    "if you have no Google account."
+                )
             if not keep:
                 result["cleanup_hint"] = (
                     f"Temporary transfer: call share_gdrive(action='delete', file_id='{uploaded['id']}') "
@@ -961,14 +1115,18 @@ def share_gdrive(
                 )
                 fid = str(uploaded["id"])
                 uploaded_ids.append(fid)
-                batches.append({
+                batch_entry: Dict[str, Any] = {
                     "chunk": idx,
                     "file_id": fid,
                     "name": uploaded.get("name", zip_name),
                     "file_count": len(group),
                     "size_bytes": int(uploaded.get("size", zip_path.stat().st_size)),
                     "web_view_link": uploaded.get("webViewLink", f"https://drive.google.com/file/d/{fid}/view"),
-                })
+                }
+                if anyone_with_link:
+                    _grant_anyone_reader(access_token, fid)
+                    batch_entry["direct_download_url"] = f"https://drive.google.com/uc?export=download&id={fid}"
+                batches.append(batch_entry)
 
         response: Dict[str, Any] = {
             "status": "ok",
@@ -981,6 +1139,17 @@ def share_gdrive(
         }
         if len(uploaded_ids) == 1:
             response["file_id"] = uploaded_ids[0]
+        if email_clean:
+            response["shared_with_email"] = email_clean
+        if anyone_with_link:
+            response["anyone_with_link"] = True
+        else:
+            response["access_hint"] = (
+                "If your Google Drive tool cannot read these file_ids (account mismatch), look up your "
+                "own Google email and call share_gdrive(action='share', share_with_email='<email>') to "
+                f"trust your account on '{folder_name}', or call share_gdrive(action='share', "
+                "file_ids=[...], anyone_with_link=true) if you have no Google account."
+            )
         if not keep:
             response["cleanup_hint"] = (
                 "Temporary transfer: call share_gdrive(action='delete', file_ids=...) "

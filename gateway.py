@@ -4117,7 +4117,8 @@ SHARE_TOOL_SPECS = [
         "description": (
             "Upload one local file, a list of files (paths), or a directory to the user's Google Drive "
             "(_remote_harness_transfer) via OAuth 2.0 Device Flow (drive.file scope) and return file_id(s). "
-            "Supports action='upload'|'delete'|'cleanup'|'logout', keep, pack_zip, chunks, glob_pattern."
+            "Supports action='upload'|'share'|'delete'|'cleanup'|'logout', share_with_email, anyone_with_link, keep, pack_zip, chunks, glob_pattern. "
+            "If the client Drive tool cannot read file_id (account mismatch), look up your own Google email and call action='share' with share_with_email='<email>' once to trust your account, or use anyone_with_link=true if you have no Google account."
         ),
         "inputSchema": {
             "type": "object",
@@ -4125,7 +4126,7 @@ SHARE_TOOL_SPECS = [
                 "path": {"type": "string"},
                 "paths": {"type": "array", "items": {"type": "string"}},
                 "folder_name": {"type": "string"},
-                "action": {"type": "string", "enum": ["upload", "delete", "cleanup", "logout"]},
+                "action": {"type": "string", "enum": ["upload", "share", "delete", "cleanup", "logout"]},
                 "file_id": {"type": "string"},
                 "file_ids": {"type": "array", "items": {"type": "string"}},
                 "keep": {"type": "boolean"},
@@ -4133,6 +4134,8 @@ SHARE_TOOL_SPECS = [
                 "chunks": {"type": "integer"},
                 "glob_pattern": {"type": "string"},
                 "archive_name": {"type": "string"},
+                "share_with_email": {"type": "string", "description": "Google account email to grant reader access (no notification email) on the transfer folder (and file_id if provided)."},
+                "anyone_with_link": {"type": "boolean", "description": "If true, grant anyone-with-the-link reader access on uploaded file(s) or specified file_id(s) and return direct_download_url."},
                 "max_age_hours": {"type": "number"},
             },
             "required": [],
