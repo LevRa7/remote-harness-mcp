@@ -3,7 +3,9 @@
 > **An open-source MCP server that turns Gemini, ChatGPT, and Claude (App & Web — including free accounts!) from a chatbot into a full-fledged remote agent.**
 > Type a task on your phone or browser — your PC, laptop, server, or Android device executes it, and the model reports back with real results.
 
-[English](README.md) | [🇷🇺 Русская версия](README_RU.md)
+**Python** · **38+ MCP Tools** · **OAuth 2.1 / Tailscale Funnel** · **MIT License**
+
+[English](README.md) | [🇷🇺 Русская версия](README_RU.md) | [Security Policy](SECURITY.md) | [CI](.github/workflows/ci.yml) | [Rust Successor (`remote-harness-mcp-rs`)](https://github.com/LevRa7/remote-harness-mcp-rs)
 
 > [!IMPORTANT]
 > **Deprecated / retired.** The legacy npm package `remote-harness-mcp` is no
@@ -27,14 +29,14 @@ AI assistants in a browser or on a phone can talk, but they cannot *do* anything
 - searches files in milliseconds with SQLite FTS5 (`fs_index`), `glob_find`, and compact `grep_search`;
 - starts long-running jobs, timers/cron, public file/folder shares, and reads host/phone telemetry.
 
-```text
- 📱 Gemini / ChatGPT / Claude (App & Web — including free accounts)
-              │  MCP (SSE / Streamable HTTP / OAuth 2.1) over HTTPS
-              ▼
-     ☁️  Tailscale Funnel or --quick-tunnel  ← ingress and TLS
-              │  127.0.0.1:<port>
-              ▼
-   💻 Your machine: the MCP node executes the task · PC · laptop · server · Android
+```mermaid
+flowchart LR
+    Client["AI Client<br/>Gemini / ChatGPT / Claude<br/>(App & Web, including free tiers)"]
+    Ingress["Public Ingress & TLS<br/>Tailscale Funnel or --quick-tunnel"]
+    Node["Your Machine (127.0.0.1:port)<br/>MCP Node: Shell · Files · Search · Jobs · Telemetry<br/>PC · Laptop · Server · Android"]
+
+    Client -->|MCP SSE / Streamable HTTP / OAuth 2.1| Ingress
+    Ingress -->|Loopback| Node
 ```
 
 Since 0.7.0 no separate relay gateway is required: the node publishes itself. Details below.
@@ -75,14 +77,14 @@ no ports opened on the router, and no second place that holds your token. The pu
 ingress and the TLS certificate come from Tailscale, which stays the only external
 dependency.
 
-```text
- 📱 Gemini (App/Web)
-        │  HTTPS  https://<node>.<tailnet>.ts.net/sse?token=…
-        ▼
- ☁️  Tailscale Funnel  ← public ingress and TLS; no server or domain of your own
-        │  127.0.0.1:<port>
-        ▼
- 💻  The MCP node on your machine: tools, files, shares, autostart
+```mermaid
+flowchart LR
+    Client["Gemini / ChatGPT / Claude<br/>(App & Web)"]
+    Funnel["Tailscale Funnel<br/>Public HTTPS & TLS<br/>(No VPS or own domain)"]
+    Node["Local MCP Node (127.0.0.1:port)<br/>Tools · Files · Shares · Autostart"]
+
+    Client -->|"HTTPS https://&lt;node&gt;.&lt;tailnet&gt;.ts.net/sse?token=…"| Funnel
+    Funnel -->|"Loopback 127.0.0.1"| Node
 ```
 
 ### What now lives on the machine
